@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Turn results.json into one self-contained HTML report.
+
+Usage: report.py --data DIR [--out FILE]
+
+The file needs no server, no network and no library. Also prints the summary
+the agent relays in chat: what was recognized and what could not be.
+"""
+
+import argparse
+import datetime
+import html
+import json
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from common import parse_day  # noqa: E402
+
+W, H = 960, 200
+LEFT, RIGHT, TOP, BOTTOM = 56, 96, 38, 26
+
+
+def esc(value):
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def fmt(value, digits=2):
+    if value is None:
+        return "–"
+    if isinstance(value, float):
+        if abs(value) >= 10000:
+            return compact(value)
+        return ("%.*f" % (digits, value)).rstrip("0").rstrip(".") if digits else "%d" % round(value)
+    return "{:,}".format(value) if isinstance(value, int) else str(value)
+
+
+def compact(value):
+    value = float(value)
+    for limit, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if abs(value) >= limit:
+            return ("%.1f" % (value / limit)).rstrip("0").rstrip(".") + suffix
+    return "%d" % round(value)
+
+
+def share(value):
+    return "–" if value is None else "%.1f%%" % (value * 100)
+
+
+def times(value):
+    return "–" if value is None else "×" + fmt(float(value), 2)
+
+
+def nice_ticks(low, high, count=4):
+    if high <= low:
+        high = low + 1
+    raw = (high - low) / count
+    power = 10 ** math.floor(math.log10(raw))
+    step = next(m * power for m in (1, 2, 2.5, 5, 10) if m * power >= raw)
+    value = math.floor(low / step) * step
+    ticks = []
+    while value < high + step * 0.999:
+        ticks.append(round(value, 10))
+        value += step
+    return ticks
+
+
+class Timeline:
+    """Shared horizontal scale: every chart uses the same dates at the same x."""
+
+    def __init__(self, weeks):
+        self.start = parse_day(weeks[0]["week"])
+        self.end = parse_day(weeks[-1]["week"]) + datetime.timedelta(days=7)
+        self.span = max((self.end - self.start).days, 1)
+        self.weeks = weeks
+        self.points = [self.x(parse_day(w["week"]) + datetime.timedelta(days=3)) for w in weeks]
+
+    def x(self, date):
+        if isinstance(date, str):
+            date = parse_day(date)
+        return LEFT + (W - LEFT - RIGHT) * (date - self.start).days / self.span
+
+    def month_starts(self):
+        cursor = self.start.replace(day=1)
+        while cursor < self.end:
+            if cursor >= self.start:
+                yield cursor
+            cursor = (cursor.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+
+
+def chart(timeline, title, subtitle, series, events, unit_format=compact, top=None, note=None):
+    """One measure over time. `series` is a list of (label, css class, values, hollow flags)."""
+    values = [v for _, _, data, _ in series for v in data if v is not None]
+    low = min(0, min(values)) if values else 0
+    ticks = nice_ticks(low, top if top is not None else (max(values) if values else 1))
+    low, high = ticks[0], ticks[-1]
+    plot_h = H - TOP - BOTTOM
+
+    def y(value):
+        return TOP + plot_h * (1 - (value - low) / (high - low))
+
+    parts = ['<svg viewBox="0 0 %d %d" role="img" aria-label="%s" class="chart" data-chart>' % (W, H, esc(title))]
+    for tick in ticks:
+        parts.append('<line class="grid" x1="%d" x2="%d" y1="%.1f" y2="%.1f"/>' % (LEFT, W - RIGHT, y(tick), y(tick)))
+        parts.append('<text class="tick" x="%d" y="%.1f" text-anchor="end">%s</text>' % (LEFT - 8, y(tick) + 4, esc(unit_format(tick))))
+    parts.append('<line class="axis" x1="%d" x2="%d" y1="%.1f" y2="%.1f"/>' % (LEFT, W - RIGHT, y(0), y(0)))
+    months = list(timeline.month_starts())
+    for month in months:
+        # Over a long history, label quarters only, and say the year where it changes.
+        if len(months) > 18 and month.month not in (1, 4, 7, 10):
+            continue
+        text = month.strftime("%b %Y") if month.month == 1 or month == months[0] else month.strftime("%b")
+        parts.append('<text class="tick" x="%.1f" y="%d" text-anchor="middle">%s</text>' % (
+            timeline.x(month), H - 8, esc(text)))
+
+    previous_x, raised = None, False
+    for event in events:
+        ex = timeline.x(event["date"])
+        # Two events close together: lift every second number so they do not run into each other.
+        raised = previous_x is not None and ex - previous_x < 16 and not raised
+        previous_x = ex
+        top_y = TOP - (18 if raised else 4)
+        parts.append('<line class="event" x1="%.1f" x2="%.1f" y1="%d" y2="%.1f"/>' % (ex, ex, top_y, TOP + plot_h))
+        parts.append('<text class="event-label" x="%.1f" y="%d" text-anchor="middle">%d</text>' % (ex, top_y - 4, event["n"]))
+
+    ends = []
+    for label, cls, data, hollow in series:
+        segment, last_point = [], None
+        for index, value in enumerate(data):
+            if value is None:
+                if len(segment) > 1:
+                    parts.append('<polyline class="line %s" points="%s"/>' % (cls, " ".join(segment)))
+                segment = []
+                continue
+            px, py = timeline.points[index], y(value)
+            segment.append("%.1f,%.1f" % (px, py))
+            last_point = (px, py, value)
+            if hollow and hollow[index]:
+                parts.append('<circle class="dot %s hollow" cx="%.1f" cy="%.1f" r="4"/>' % (cls, px, py))
+        if len(segment) > 1:
+            parts.append('<polyline class="line %s" points="%s"/>' % (cls, " ".join(segment)))
+        if last_point:
+            parts.append('<circle class="dot %s end" cx="%.1f" cy="%.1f" r="4"/>' % (cls, last_point[0], last_point[1]))
+            ends.append([last_point[0] + 9, last_point[1] + 4, unit_format(last_point[2]) + (" " + label if len(series) > 1 else "")])
+    # End labels that would sit on top of each other are spread apart.
+    ends.sort(key=lambda e: e[1])
+    for index in range(1, len(ends)):
+        if ends[index][1] - ends[index - 1][1] < 13:
+            ends[index][1] = ends[index - 1][1] + 13
+    for ex, ey, text in ends:
+        parts.append('<text class="end-label" x="%.1f" y="%.1f">%s</text>' % (ex, ey, esc(text)))
+    parts.append('<line class="cross" x1="0" x2="0" y1="%d" y2="%.1f" visibility="hidden"/>' % (TOP, TOP + plot_h))
+    parts.append('<rect class="hit" x="%d" y="%d" width="%d" height="%d"/>' % (LEFT, TOP, W - LEFT - RIGHT, plot_h))
+    parts.append("</svg>")
+
+    legend = ""
+    if len(series) > 1:
+        legend = '<div class="legend">%s</div>' % "".join(
+            '<span><i class="key %s"></i>%s</span>' % (cls, esc(label)) for label, cls, _, _ in series)
+    return '<figure><figcaption><b>%s</b> <span>%s</span></figcaption>%s%s%s</figure>' % (
+        esc(title), esc(subtitle), legend, "".join(parts), '<p class="note">%s</p>' % esc(note) if note else "")
+
+
+def sparkline(points):
+    """Recovery after an event: each step relative to the level before it (1.0 = same)."""
+    known = [p for p in points if p is not None]
+    if not known:
+        return ""
+    width, height, pad = 150, 36, 4
+    high = max(max(known), 1.2)
+    step = (width - 2 * pad) / max(len(points) - 1, 1)
+
+    def y(value):
+        return pad + (height - 2 * pad) * (1 - value / high)
+
+    coords = ["%.1f,%.1f" % (pad + i * step, y(p)) for i, p in enumerate(points) if p is not None]
+    return ('<svg class="spark" viewBox="0 0 %d %d" role="img" aria-label="30-day steps after the event, relative to before">'
+            '<line class="axis" x1="%d" x2="%d" y1="%.1f" y2="%.1f"/><polyline class="line s1" points="%s"/></svg>') % (
+        width, height, pad, width - pad, y(1.0), y(1.0), " ".join(coords))
+
+
+def table(headers, rows, numeric_from=1):
+    head = "".join("<th%s>%s</th>" % (' class="num"' if i >= numeric_from else "", esc(h)) for i, h in enumerate(headers))
+    body = "".join(
+        "<tr>%s</tr>" % "".join(
+            "<td%s>%s</td>" % (' class="num"' if i >= numeric_from else "", cell if isinstance(cell, Raw) else esc(cell))
+            for i, cell in enumerate(row))
+        for row in rows)
+    return '<div class="scroll"><table><thead><tr>%s</tr></thead><tbody>%s</tbody></table></div>' % (head, body)
+
+
+class Raw(str):
+    """Markup that is already escaped."""
+
+
+def pct(value):
+    return "not known yet" if value is None else "%d%%" % round(value * 100)
+
+
+def rate_pair(before, after, window):
+    key = str(window)
+    return "%s → %s" % (pct(before["fix_rate"][key]["rate"]), pct(after["fix_rate"][key]["rate"]))
+
+
+def side(summary):
+    return "%s changes: %s features, %s fixes; %s people; median size %s lines" % (
+        fmt(summary["units"]), fmt(summary["features"]), fmt(summary["fixes"]), fmt(summary["people"]),
+        fmt(summary["median_size"], 0))
+
+
+def event_title(event):
+    members = event.get("members") or []
+    if len(members) <= 1:
+        return esc(event["title"])
+    return "%d events close together" % len(members)
+
+
+def event_card(event, windows):
+    comparison = event["comparison"]
+    members = event.get("members") or []
+    listing = ""
+    if len(members) > 1:
+        listing = '<ul class="members">%s</ul>' % "".join(
+            "<li><b>%s</b> %s</li>" % (esc(m["date"]), esc(m["title"])) for m in members)
+    head = '<header><span class="badge">%d</span><div><h3>%s</h3><p class="meta">from %s%s</p></div></header>%s' % (
+        event["n"], event_title(event), esc(event["date"]),
+        "" if len(members) > 1 else " · " + esc(event["type"].replace("_", " ")), listing)
+    before, after = comparison["before"], comparison["after"]
+    window = comparison["fix_window"]
+    others = [w for w in windows if w != window]
+    if window:
+        big = rate_pair(before, after, window)
+        label = "Features that needed a fix within %d days" % window
+    else:
+        big, label = "not known yet", "Features that needed a fix"
+    tiles = (
+        '<div class="tiles">'
+        '<div class="tile"><span class="label">Throughput</span><span class="value">%s</span>'
+        '<span class="sub">features per person per month: %s → %s</span>'
+        '<span class="sub">net of fixes (features minus fixes, whole team): %s · features, whole team: %s</span></div>'
+        '<div class="tile"><span class="label">%s</span><span class="value">%s</span>'
+        '<span class="sub">%s</span>'
+        '<span class="sub">fixes per feature: %s → %s · first draft: %s → %s</span></div>'
+        '</div>') % (
+        times(comparison["throughput_x"]), fmt(before["features_per_person_month"], 1), fmt(after["features_per_person_month"], 1),
+        times(comparison.get("net_x")), times(comparison.get("features_x")),
+        esc(label), esc(big),
+        esc(" · ".join("within %d days: %s" % (w, rate_pair(before, after, w)) for w in others)),
+        fmt(before["fixes_per_feature"]), fmt(after["fixes_per_feature"]), fmt(before["draft"], 2), fmt(after["draft"], 2))
+    notes = "".join('<li>%s</li>' % esc(n) for n in comparison["notes"])
+    if event.get("overlaps"):
+        notes += "<li>Within %s of: %s. The effects cannot be told apart.</li>" % (
+            "half a comparison window", esc("; ".join(event["overlaps"])))
+    details = ['<p class="meta">Before (%d days): %s.<br>After (%d days): %s.</p>' % (
+        comparison["before_days"], esc(side(before)), comparison["after_days"], esc(side(after)))]
+    curve = (event.get("recovery") or {}).get("throughput")
+    if curve:
+        details.append('<h4>After the event, in 30-day steps</h4><div class="recovery"><span>Throughput: %s%s</span>%s</div>' % (
+            esc(curve["status"]),
+            " (lowest %s of the earlier level%s)" % (
+                times(curve["lowest"]),
+                ", back after %d months" % curve["months_to_recover"] if curve.get("months_to_recover") else "")
+            if curve.get("lowest") is not None else "",
+            sparkline(curve["points"])))
+    steps = event.get("fix_rate_steps")
+    if steps and steps["points"]:
+        details.append('<div class="recovery"><span>Features that needed a fix within %d days, step by step: %s</span></div>' % (
+            steps["window"], esc(", ".join(pct(p) for p in steps["points"]))))
+    if event.get("people"):
+        details.append("<h4>People with enough changes on both sides</h4>" + table(
+            ["Person", "Before", "After", "Throughput", "First draft"],
+            [[p["person"], p["units_before"], p["units_after"], times(p["throughput_x"]), times(p["draft_x"])]
+             for p in event["people"]]))
+    evidence = "".join('<p class="meta">Evidence: %s</p>' % esc(m["evidence"]) for m in members if m.get("evidence"))
+    return ('<article class="card">%s<p class="sentence">%s</p>%s%s<details><summary>Details</summary>%s%s</details></article>' % (
+        head, esc(comparison["sentence"]), tiles, '<ul class="notes">%s</ul>' % notes if notes else "",
+        "".join(details), evidence))
+
+
+CSS = """
+:root{color-scheme:light;--page:#f9f9f7;--surface:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;
+--grid:#e1e0d9;--axis:#c3c2b7;--border:rgba(11,11,11,.10);--s1:#2a78d6;--s2:#eb6834;--s3:#1baf7a;--s4:#eda100}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;
+--ink2:#c3c2b7;--muted:#898781;--grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;--s3:#199e70;--s4:#c98500}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1040px;margin:0 auto;padding:32px 20px 80px}
+h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:48px 0 12px}h3{font-size:16px;margin:0}
+h4{font-size:14px;margin:18px 0 6px}main>h3{margin:28px 0 6px}
+p{margin:6px 0}.meta,.note,figcaption span{color:var(--ink2);font-size:13px}
+.lead{color:var(--ink2);margin:0 0 24px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.panel,.card,figure{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin:0 0 16px}
+.panel ul{margin:6px 0;padding-left:20px}.panel li{margin:4px 0}
+figure{padding:14px 14px 8px}figcaption{margin:0 4px 4px}
+.chart{width:100%;height:auto;display:block;overflow:visible}
+.grid{stroke:var(--grid);stroke-width:1}.axis{stroke:var(--axis);stroke-width:1}
+.tick{fill:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}
+.dot{stroke:var(--surface);stroke-width:2}.dot.s1{fill:var(--s1)}.dot.s2{fill:var(--s2)}
+.dot.hollow{fill:var(--surface);stroke-width:2}.dot.s1.hollow{stroke:var(--s1)}.dot.s2.hollow{stroke:var(--s2)}
+.end-label{fill:var(--ink);font-size:12px;font-weight:600}
+.event{stroke:var(--ink2);stroke-width:1;opacity:.55}.event.unsure{opacity:.25}
+.event-label{fill:var(--ink2);font-size:10px;font-weight:600}
+.cross{stroke:var(--ink);stroke-width:1;opacity:.5}.hit{fill:transparent}
+.legend{display:flex;gap:16px;font-size:13px;color:var(--ink2);margin:0 4px 2px}
+.key{display:inline-block;width:14px;height:2px;vertical-align:middle;margin-right:6px}
+.key.s1{background:var(--s1)}.key.s2{background:var(--s2)}
+.tip{position:fixed;pointer-events:none;background:var(--surface);border:1px solid var(--border);border-radius:8px;
+padding:8px 10px;font-size:12px;box-shadow:0 4px 16px rgba(0,0,0,.12);display:none;z-index:5;min-width:190px}
+.tip b{display:block;margin-bottom:4px}.tip div{display:flex;justify-content:space-between;gap:16px}
+.tip div span:first-child{color:var(--ink2)}.tip div span:last-child{font-weight:600;font-variant-numeric:tabular-nums}
+.card header{display:flex;gap:12px;align-items:flex-start;margin-bottom:10px}
+.badge{flex:none;width:26px;height:26px;border-radius:50%;border:1px solid var(--axis);color:var(--ink2);
+font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.tile{border:1px solid var(--border);border-radius:8px;padding:10px 14px;display:flex;flex-direction:column}
+.tile .label{color:var(--ink2);font-size:13px}.tile .value{font-size:32px;font-weight:600;line-height:1.2}
+.tile .sub{color:var(--ink2);font-size:12px}
+.tiles.three{grid-template-columns:repeat(3,1fr);margin:0 0 6px}.tiles.three .value{font-size:44px}
+@media (max-width:760px){.tiles.three{grid-template-columns:1fr}}
+.none{color:var(--ink2)}.sentence{font-size:16px;margin:0 0 12px}.members{margin:0 0 10px 38px;padding-left:16px;font-size:13px;color:var(--ink2)}.key.s3{background:var(--s3)}.key.s4{background:var(--s4)}.line.s4{stroke:var(--s4)}.dot.s4{fill:var(--s4)}.dot.s4.hollow{stroke:var(--s4)}.line.s3{stroke:var(--s3)}.dot.s3{fill:var(--s3)}.dot.s3.hollow{stroke:var(--s3)}.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:0 0 8px}.hero .tile .value{font-size:30px}.notes{color:var(--ink2);font-size:13px;margin:10px 0 0;padding-left:18px}
+details{margin-top:10px}summary{cursor:pointer;color:var(--ink2);font-size:13px}
+.recovery{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;margin:4px 0}
+.spark{width:150px;height:36px;flex:none}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--grid);white-space:nowrap}
+th{color:var(--ink2);font-weight:600}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+td:first-child{white-space:normal}
+ol.events{columns:2;column-gap:32px;font-size:13px;padding-left:22px;margin:8px 0}
+ol.events li{break-inside:avoid;margin:2px 0}ol.events .meta{font-size:12px}
+.reliability{display:flex;gap:24px;flex-wrap:wrap;margin:10px 0 0}
+.reliability div{display:flex;flex-direction:column}.reliability b{font-size:22px}
+.reliability span{color:var(--ink2);font-size:12px}
+@media (max-width:640px){.tiles{grid-template-columns:1fr}ol.events{columns:1}}
+"""
+
+JS = """
+const months = JSON.parse(document.getElementById('months').textContent);
+const tip = document.querySelector('.tip');
+const charts = [...document.querySelectorAll('[data-chart]')];
+function show(index, x, clientX, clientY) {
+  charts.forEach(c => { const l = c.querySelector('.cross'); l.setAttribute('x1', x); l.setAttribute('x2', x); l.setAttribute('visibility', 'visible'); });
+  const m = months[index];
+  tip.replaceChildren();
+  const head = document.createElement('b'); head.textContent = 'week of ' + m.week; tip.append(head);
+  for (const [label, value] of m.rows) {
+    const row = document.createElement('div'), a = document.createElement('span'), b = document.createElement('span');
+    a.textContent = label; b.textContent = value; row.append(a, b); tip.append(row);
+  }
+  tip.style.display = 'block';
+  const width = tip.offsetWidth, left = clientX + 16 + width > innerWidth ? clientX - 16 - width : clientX + 16;
+  tip.style.left = left + 'px'; tip.style.top = Math.max(8, clientY - 20) + 'px';
+}
+function hide() { tip.style.display = 'none'; charts.forEach(c => c.querySelector('.cross').setAttribute('visibility', 'hidden')); }
+charts.forEach(chart => {
+  const hit = chart.querySelector('.hit');
+  hit.addEventListener('pointermove', e => {
+    const box = chart.getBoundingClientRect(), x = (e.clientX - box.left) * %d / box.width;
+    let best = 0; months.forEach((m, i) => { if (Math.abs(m.x - x) < Math.abs(months[best].x - x)) best = i; });
+    show(best, months[best].x, e.clientX, e.clientY);
+  });
+  hit.addEventListener('pointerleave', hide);
+});
+""" % W
+
+
+def headline_boxes(head):
+    """Three boxes at the top: the end of the analyzed period against its start."""
+    if not head:
+        return ""
+
+    def box(label, value, sub):
+        return ('<div class="tile"><span class="label">%s</span><span class="value%s">%s</span>'
+                '<span class="sub">%s</span></div>' % (esc(label), "" if value else " none", esc(value or "not known"), esc(sub)))
+
+    def times(x):
+        return None if x is None else "×%s" % (("%.1f" % x) if x < 10 else "%.0f" % x)
+
+    def span(side):
+        return "%s to %s" % (side["from"], side["to"])
+
+    reason = head.get("reason") or "not enough history"
+    team, person, quality = head.get("throughput"), head.get("per_person"), head.get("quality")
+    boxes = []
+    if team:
+        boxes.append(box("Throughput, whole team", times(team["x"]),
+                         "%s features a month at the end, %s at the start"
+                         % (fmt(team["end"]["features_per_month"], 1), fmt(team["start"]["features_per_month"], 1))))
+    else:
+        boxes.append(box("Throughput, whole team", None, reason))
+    if person and person["x"] is not None:
+        boxes.append(box("Throughput per person", times(person["x"]),
+                         "%s features a person a month at the end (%d people), %s at the start (%d)"
+                         % (fmt(person["end"]["features_per_person_month"], 1), person["end"]["people"],
+                            fmt(person["start"]["features_per_person_month"], 1), person["start"]["people"])))
+    else:
+        boxes.append(box("Throughput per person", None, reason))
+    if quality:
+        boxes.append(box("Quality: features that needed no fix", "%d%%" % round(quality["end"]["no_fix_share"] * 100),
+                         "within %d days, for features merged %s; it was %d%% at the start"
+                         % (quality["window_days"], span(quality["end"]), round(quality["start"]["no_fix_share"] * 100))))
+    else:
+        boxes.append(box("Quality: features that needed no fix", None,
+                         "too few features have been watched long enough at both ends of the period"))
+    note = ""
+    if team:
+        note = ("The end is %s, the start is %s. Quality is a lower bound on trouble: a fix counts against a feature "
+                "only when it could be traced to it. Section 1 says what these numbers rest on."
+                % (span(team["end"]), span(team["start"])))
+    return '<div class="tiles three">%s</div><p class="meta">%s</p>' % ("".join(boxes), esc(note))
+
+
+def build(results):
+    weeks = results["weekly"]
+    timeline = Timeline(weeks)
+    findings = results["findings"]
+    repo = results["repo"]
+    weights = results["weights"]
+    windows = weights["fix_windows_days"]
+    totals = results["totals"]
+    provider = results.get("provider") or {}
+    name = "%s/%s" % (provider["owner"], provider["name"]) if provider else os.path.basename(repo.get("repo", "repository"))
+
+    # One numbered marker per group of events; events close together share a number.
+    leads = [e for e in results["events"] if e.get("members")]
+    for number, event in enumerate(leads, 1):
+        event["n"] = number
+    numbered = {e["group"]: e["n"] for e in leads}
+    with_numbers = [e for e in leads if e.get("comparison") and not e["comparison"].get("reason")]
+    visible = [e for e in with_numbers if e["comparison"]["visible"]]
+    quiet = [e for e in leads if e not in visible]
+    other = [e for e in results["events"] if not e.get("group")]
+
+    partial = [w["partial"] for w in weeks]
+
+    def percent(values):
+        return [None if v is None else v * 100 for v in values]
+
+    charts = [
+        chart(timeline, "Features and fixes", "merged per week", [
+            ("features", "s1", [w["features"] for w in weeks], partial),
+            ("fixes", "s2", [w["fixes"] for w in weeks], partial)], leads,
+            note="A feature is a merged change classified as mostly a feature; changes linked to the same issue count once. "
+                 "A fix is a change that is mostly a fix, a revert or a corrective rewrite. This is an approximation and need "
+                 "not match what the company calls a feature. Hollow points are weeks the history covers only in part."),
+        chart(timeline, "Net throughput", "features minus fixes, per week", [
+            ("net", "s1", [w["net"] for w in weeks], partial)], leads,
+            note="Below zero, the team merged more repairs than new features that week."),
+        chart(timeline, "Features that needed a fix", "percent of features merged in the four weeks up to each point", [
+            ("within %d days" % window, "s%d" % (index + 1), percent([w["fix_rate"][str(window)] for w in weeks]), None)
+            for index, window in enumerate(windows[:4])], leads, unit_format=lambda v: "%d%%" % round(v),
+            note="A feature needed a fix when a later fix was judged, from its diff, to repair a fault that feature "
+                 "introduced. A fix that only passes through a feature's lines does not count. Each line stops where the "
+                 "features are too recent to have been watched for that long: they are not known to be clean, they are "
+                 "not known yet."),
+    ] + ([] if not any(w["draft"] is not None for w in weeks) else [
+        chart(timeline, "First-draft quality", "1.0 = merged without corrections; four weeks up to each point", [
+            ("first draft", "s1", [w["draft"] for w in weeks], None)], leads, unit_format=lambda v: "%.2f" % v, top=1.0,
+            note="From review comments that were followed by a change, weighted by how serious they were."),
+    ]) + [
+        chart(timeline, "Project size" if not repo.get("since") else "Growth since %s" % repo["since"],
+              "lines of code, cumulative net of additions and removals", [
+            ("lines", "s1", [w["project_lines"] for w in weeks], None)], leads),
+        chart(timeline, "Change size", "median lines changed per merged change; four weeks up to each point", [
+            ("lines", "s1", [w["median_size"] for w in weeks], None)], leads),
+    ]
+    week_data = [{
+        "week": w["week"], "x": round(timeline.points[i], 1),
+        "rows": [["Features", fmt(w["features"])], ["Fixes", fmt(w["fixes"])], ["Net", fmt(w["net"])],
+                 ["Changes", fmt(w["units"])]]
+                + [["Needed a fix within %d days" % window, pct(w["fix_rate"][str(window)])] for window in windows]
+                + [["First draft", fmt(w["draft"], 2)], ["Project lines", fmt(w["project_lines"])],
+                   ["Median change size", fmt(w["median_size"], 0)]],
+    } for i, w in enumerate(weeks)]
+
+    def members_list(event):
+        return "".join("<div><b>%s</b> %s</div>" % (esc(m["date"]), esc(m["title"])) for m in event["members"])
+
+    event_list = "".join('<li value="%d">%s</li>' % (e["n"], members_list(e)) for e in leads)
+    other_list = table(["Date", "Event", "Why it has no comparison"],
+                       [[e["date"], e["title"], e.get("reason") or ""] for e in other], 3) if other else ""
+
+    rel = results.get("reliability") or {}
+    curve = results.get("delay_curve")
+    hero = '<div class="hero">%s</div>' % "".join(
+        '<div class="tile"><span class="label">%s</span><span class="value">%s</span><span class="sub">%s</span></div>' % (
+            esc(label), esc(value), esc(sub)) for label, value, sub in [
+            ("Features merged", fmt(totals["features"]), "%s changes in all" % fmt(totals["units"])),
+            ("Fixes merged", fmt(totals["fixes"]), "%s for every feature" % fmt(totals["fixes_per_feature"])),
+            ("Fixes traced to the change they repair", fmt(rel.get("fixes_with_a_named_target", 0)),
+             "%s repair older code, or the origin could not be told" % fmt(rel.get("fixes_of_older_or_unknown_code", 0))),
+            ("Fixes that close a reported issue", fmt(results.get("fixes_closing_an_issue", 0)),
+             "the ones that reached someone who reported them"),
+        ] + [("Features that needed a fix within %d days" % window, pct(totals["fix_rate"][str(window)]["rate"]),
+              "of %s features watched that long" % fmt(totals["fix_rate"][str(window)]["features"])) for window in windows])
+
+    def share_or_dash(value):
+        return "–" if value is None else "%d%%" % round(value * 100)
+
+    reliability = (
+        '<div class="reliability">'
+        '<div><b>%s</b><span>analysis mode</span></div>'
+        '<div><b>%s</b><span>of changes have no clear type (neutral)</span></div>'
+        '<div><b>%s</b><span>of review comments have a severity</span></div>'
+        '</div>') % (esc(findings["mode"]), share_or_dash(findings["unclear_units_share"]),
+                     share_or_dash(findings["comments_classified_share"]))
+
+    def rates(row):
+        density = row["density"][str(windows[min(1, len(windows) - 1)])]["value"]  # the 90-day one
+        return [pct(row["fix_rate"][str(window)]["rate"]) if row["fix_rate"][str(window)]["rate"] is not None
+                else "too few" for window in windows] + [fmt(density) if density is not None else "too few"]
+
+    density_window = windows[min(1, len(windows) - 1)]
+    rate_headers = ["Fix within %d days" % window for window in windows] + ["Fixes per 1000 lines per month"]
+
+    def of(part, whole):
+        return "%s of %s" % (fmt(part), fmt(whole)) + (" (%d%%)" % round(100 * part / whole) if whole else "")
+
+    reliability_rows = []
+    first = rel.get("first_pass_against_diff")
+    if first:
+        reliability_rows += [
+            ["Changes read twice: first from the title and description (%s), then with the diff (%s)" % (
+                rel["sources"].get("title", "first pass"), rel["sources"].get("diff", "second pass")), fmt(first["changes"])],
+            ["Same type both times", "%d%%" % round(first["same_type"] * 100)],
+            ["Called a fix from the title, still a fix after reading the diff", of(first["still_fix_after_diff"], first["called_fix"])],
+            ["Sample the first pass was sure were not fixes, that turned out to be fixes", of(first["of_those_were_fixes"], first["sample_of_sure_non_fixes"])],
+        ]
+    second = rel.get("second_opinion")
+    if second:
+        reliability_rows += [
+            ["Changes given to a second model with the same diff (%s)" % rel["sources"].get("audit", "second opinion"), fmt(second["changes"])],
+            ["Same answer on fix or not a fix", "%d%%" % round(second["same_fix_or_not"] * 100)],
+            ["Same type", "%d%%" % round(second["same_type"] * 100)],
+            ["Fixes both called a fix, and named the same change as what it repairs", of(second["of_those_same_target"], second["fixes_both_agree_on"])],
+        ]
+    again = rel.get("same_model_again")
+    if again:
+        reliability_rows += [
+            ["Changes given to the same model again, with exactly the same input", fmt(again["changes"])],
+            ["Same answer on fix or not a fix, both times", "%d%%" % round(again["same_fix_or_not"] * 100)],
+            ["Fixes it called a fix both times, and named the same change as what it repairs", of(again["of_those_same_target"], again["fixes_both_agree_on"])],
+        ]
+    reliability_panel = ('<div class="panel"><h3>How far the classification can be trusted</h3>%s<p class="meta">Nobody here is the '
+                         'truth: these are rates of agreement between models. Where two readings of the same diff disagree, the '
+                         'numbers built on them are uncertain by about that much.</p></div>' % table(["Check", "Result"], reliability_rows)
+                         ) if reliability_rows else ""
+    delay_panel = ""
+    if curve:
+        delay_panel = ('<div class="panel"><h3>How long a fix takes to arrive</h3><p>Half of the fixes arrived within %d days of the '
+                       'feature they repair. %s</p>%s<p class="meta">Counted over features merged at least %d days ago, so that late '
+                       'fixes are not missing; %d fixes. Read the fix-rate window that matches how this software ships: the '
+                       'faster problems surface, the shorter the window that already tells the story.</p></div>') % (
+            curve["median_days"],
+            esc("; ".join("%d%% within %d days" % (round(p["share"] * 100), p["days"]) for p in curve["by_day"]) + "."),
+            "", curve["horizon_days"], curve["fixes"])
+    people_rows = [[p["person"] + ("" if p.get("is_person", True) else " (app account)"), p["units"], p["features"],
+                    p["fixes"]] + rates(p) + [fmt(p["draft"], 2), fmt(p["repair_points"]), fmt(p["review_points"]),
+                                              p["review_confirmed_later"], fmt(p["review_missed"])]
+                   for p in results["people"]]
+
+    def group_rows(rows):
+        return [[r["group"], r["units"], r["features"]] + rates(r)
+                + [fmt(r["draft"], 2) if r["draft"] is not None else "too few", fmt(r["median_size"], 0)] for r in rows]
+
+    group_headers = ["Group", "Changes", "Features"] + rate_headers + ["First draft", "Median size"]
+
+    def quiet_row(event):
+        comparison = event.get("comparison") or {}
+        label = "; ".join("%s %s" % (m["date"], m["title"]) for m in event["members"])
+        if comparison.get("reason") or not comparison:
+            return [Raw("%d. %s" % (event["n"], esc(label))), "–", "–", comparison.get("reason") or event.get("reason") or ""]
+        window = comparison["fix_window"]
+        return [Raw("%d. %s" % (event["n"], esc(label))), times(comparison["throughput_x"]), times(comparison.get("net_x")),
+                "%s within %d days" % (rate_pair(comparison["before"], comparison["after"], window), window) if window
+                else "not known yet"]
+
+    questions = [
+        "Is the number of people right? %d people have at least one change. Two accounts of one person are counted as two people; say which ones to merge." % totals["people"],
+        "Are agents used in ways that leave no trace in commits or pull requests? If so, since when?",
+        "Are there events the repository does not show: a process change, a new way of working, a tool that is configured elsewhere? Give a date and a name.",
+        "How long does it take for a problem to surface here: how often do you release, and do users install on their own schedule? That decides which of the %s-day windows to read first." % "/".join(str(w) for w in windows),
+    ]
+    if any(e["certainty"] != "sure" for e in results["events"]):
+        questions.append("Some events are marked uncertain. Confirm or reject them to get a comparison for them.")
+
+    body = [
+        "<h1>10x or not: %s</h1>" % esc(name),
+        '<p class="lead">%s to %s · branch %s · generated %s</p>' % (
+            esc(results["first"]), esc(results["last"]), esc(repo.get("branch")), esc(results["generated"])),
+        headline_boxes(results.get("headline")),
+        "<h2>1. What was recognized, and what was not</h2>",
+        '<div class="cols"><div class="panel"><h3>Recognized</h3><ul>%s</ul></div>'
+        '<div class="panel"><h3>Not recognized or missing</h3><ul>%s</ul></div></div>' % (
+            "".join("<li>%s</li>" % esc(x) for x in findings["found"]),
+            "".join("<li>%s</li>" % esc(x) for x in findings["missing"])),
+        '<div class="panel"><h3>How far to trust the numbers below</h3>%s'
+        '<p class="meta">Everything unclear counts as neutral: it is neither a feature nor a fix. The numbers are therefore '
+        'optimistic by as much as the unclear part hides repairs. Classification by a model is not exactly repeatable; a '
+        'second run can move the numbers slightly.</p></div>' % reliability,
+        reliability_panel,
+        "<h2>2. The whole history in short</h2>", hero,
+        '<p class="meta">The longer a feature is watched, the more often it turns out to have needed a fix. Problems found in '
+        'production, after a release or after users install, arrive late; read the window that matches how this software ships.</p>',
+        delay_panel,
+        "<h2>3. Over time</h2>",
+        '<p class="meta">Numbered lines are events; events within %d days of each other share a number, because their effects '
+        'cannot be told apart. The list is below the charts. Hover a chart for the week\'s values.</p>' % weights["group_events_within_days"],
+        "".join(charts),
+        '<div class="panel"><h3>Events on the charts</h3><ol class="events">%s</ol>%s</div>' % (
+            event_list, "<details><summary>%d other events</summary>%s</details>" % (len(other), other_list) if other else ""),
+        "<details><summary>Weekly values as a table</summary>%s</details>" % table(
+            ["Week of", "Changes", "Features", "Fixes", "Net"] + rate_headers + ["First draft", "Project lines", "Median size"],
+            [[w["week"] + (" *" if w["partial"] else ""), w["units"], w["features"], w["fixes"], w["net"]]
+             + [pct(w["fix_rate"][str(window)]) for window in windows]
+             + [fmt(w["draft"], 2), fmt(w["project_lines"]), fmt(w["median_size"], 0)] for w in weeks]),
+        "<h2>4. Events after which something changed</h2>",
+        '<p class="meta">Each compares the %d days after with the %d days before. A card is shown when throughput moved by at '
+        'least %d%% or the share of features needing a fix moved by at least %d points. Throughput and quality are two '
+        'numbers and stay two: whether the quality is worth the throughput is for the reader to decide.</p>' % (
+            results["window_days"], results["window_days"], round(weights["visible_change"]["throughput"] * 100),
+            round(weights["visible_change"]["fix_rate_points"] * 100)),
+        "".join(event_card(e, windows) for e in visible) or '<p class="none">No event was followed by a visible change.</p>',
+        ("<h3>Events with no visible change, or nothing to compare</h3>" + table(
+            ["Event", "Throughput", "Net of fixes", "Features that needed a fix"], [quiet_row(e) for e in quiet]))
+        if quiet else "",
+        "<h2>5. Generations: what happened to each quarter's features</h2>",
+        '<p class="meta">A window cannot show what arrives after it. Here every quarter\'s features are followed to today. '
+        'The first columns are the share that needed a fix within that many days, counted over features watched that long. '
+        '"To date" counts every fix so far, however late; a young quarter has simply had less time.</p>',
+        table(["Merged in", "Features", "With agent trace"] + ["Fix within %d days" % w for w in windows] + ["To date", "First fix after day %d" % windows[-2]],
+              [[c["quarter"], c["features"], share_or_dash(c["agent_share"])]
+               + [pct(c["fix_rate"][str(w)]["rate"]) for w in windows]
+               + [share_or_dash(c["to_date"]),
+                  share_or_dash(sum(f["share"] for f in c["first_fix"] if f["until_day"] is None or f["until_day"] > windows[-2]))]
+               for c in results.get("cohorts", [])]),
+        "<h3>What the fixes of each quarter repair</h3>",
+        '<p class="meta">For the fixes merged in each quarter: how many an agent wrote, how many close a reported issue, and, '
+        'where the origin of the fault could be named, how old that code was and whether an agent had written it. A quarter '
+        'full of fixes can be the cost of what was just built, or a team clearing old faults; the age of what is repaired '
+        'tells the two apart.</p>',
+        table(["Merged in", "Fixes", "Written with an agent", "Close a reported issue", "Origin named",
+               "Median age of repaired code", "Repaired code older than 180 days", "Repaired code written with an agent"],
+              [[t["quarter"], t["fixes"], of(t["written_with_agent"], t["fixes"]), of(t["close_a_reported_issue"], t["fixes"]),
+                of(t["with_a_named_target"], t["fixes"]),
+                "–" if t["target_median_age_days"] is None else "%d days" % round(t["target_median_age_days"]),
+                of(t["targets_older_than_180_days"], t["targets"]) if t["targets"] else "–",
+                of(t["targets_written_with_agent"], t["targets"]) if t["targets"] else "–"]
+               for t in results.get("fix_targets", [])]),
+        "<h2>6. What goes with needing a fix</h2>",
+        '<p class="meta">Two ways to count, which pull in opposite directions. The share of features that needed a fix is '
+        'higher for large changes, because there is more in them that can be wrong. Fixes per 1000 lines per month (over each '
+        'feature\'s first %d days) is higher for small changes, because one fix weighs more against few lines. Neither alone '
+        'says which size is better.</p>' % density_window,
+        "<h3>Change size</h3>",
+        '<p class="meta">S up to %d changed lines, M up to %d, L up to %d, XL above.</p>' % (
+            weights["size_classes"]["S"], weights["size_classes"]["M"], weights["size_classes"]["L"]),
+        table(group_headers, group_rows(results["by_size"])),
+        "<h3>Agent trace</h3>", table(group_headers, group_rows(results["by_agent"])),
+        "<h3>Model named in the trace</h3>", table(group_headers, group_rows(results["by_model"])),
+        "<h2>7. People</h2>",
+        '<p class="meta">Not a ranking. Each row is one identity over the whole history. Only identities with at least %d '
+        'changes, or with review points, are listed. Repair points: earned by fixing others\' work. Review points: earned by '
+        'comments that led to a change. Missed in review: approved something that later needed repair.</p>'
+        % weights["min_units_person"],
+        table(["Identity", "Changes", "Features", "Fixes"] + rate_headers
+              + ["First draft", "Repair points", "Review points", "Confirmed later", "Missed in review"],
+              people_rows) if people_rows else '<p class="none">Nobody has enough changes.</p>',
+        "<h3>Changes that lost the most lines to repairs</h3>",
+        '<p class="meta">For checking by hand: the changes with the lowest line-weighted outcome score.</p>',
+        table(["Change", "By", "Merged", "Lines", "Replaced", "Outcome"],
+              [[Raw('<a href="%s">%s</a>' % (esc(u["url"]), esc(u["what"]))) if u.get("url") else u["what"], u["author"],
+                u["date"], u["size"], share_or_dash(u["replaced_share"]), fmt(u["outcome"], 3)] for u in results["worst"]], 3),
+        "<h2>8. Questions for you</h2>",
+        '<div class="panel"><ul>%s</ul><p class="meta">Answer in the chat; the agent applies the answers and '
+        'computes the report again.</p></div>' % "".join("<li>%s</li>" % esc(q) for q in questions),
+        "<h2>9. Values used</h2>",
+        '<p class="meta">Starting values, not measured ones. Change them in the weights file and run the scoring again.</p>',
+        '<details><summary>Weights</summary><pre>%s</pre></details>' % esc(json.dumps(weights, indent=2)),
+    ]
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1"><title>10x or not: %s</title>'
+            '<style>%s</style></head><body><main>%s</main><div class="tip"></div>'
+            '<script type="application/json" id="months">%s</script><script>%s</script></body></html>') % (
+        esc(name), CSS, "".join(body), json.dumps(week_data).replace("</", "<\\/"), JS)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--out")
+    args = parser.parse_args(argv)
+    path = os.path.join(args.data, "results.json")
+    if not os.path.exists(path):
+        print(json.dumps({"ok": False, "error": "no results.json; run score.py first"}))
+        return 1
+    with open(path, encoding="utf-8") as handle:
+        results = json.load(handle)
+    out = args.out or os.path.join(args.data, "report.html")
+    with open(out, "w", encoding="utf-8") as handle:
+        handle.write(build(results))
+    headline = []
+    for event in results["events"]:
+        comparison = event.get("comparison")
+        if comparison and not comparison.get("reason"):
+            headline.append({"from": event["date"], "events": [m["title"] for m in event.get("members", [])],
+                             "visible_change": comparison["visible"], "in_one_sentence": comparison["sentence"],
+                             "throughput_x": comparison["throughput_x"], "net_of_fixes_x": comparison.get("net_x"),
+                             "notes": comparison["notes"]})
+    totals = results["totals"]
+    print(json.dumps({"ok": True, "report": out, "headline": results.get("headline"),
+                      "recognized": results["findings"]["found"],
+                      "not_recognized_or_missing": results["findings"]["missing"],
+                      "whole_history": {"features": totals["features"], "fixes": totals["fixes"],
+                                        "features_that_needed_a_fix_within_days": totals["fix_rate"]},
+                      "events_with_numbers": headline},
+                     indent=1, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

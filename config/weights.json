@@ -1,0 +1,39 @@
+{
+  "_comment": "Starting values, not measured ones. Change them and run score.py and report.py again; nothing else needs to be repeated.",
+  "change_type": {
+    "revert": 1.0,
+    "hotfix": 1.0,
+    "corrective_rewrite": 0.7,
+    "fix": 0.4,
+    "evolutive_refactor": 0.1,
+    "feature": 0.0,
+    "chore": 0.0,
+    "unclear": 0.0
+  },
+  "hotfix_days": 7,
+  "fix_on_fix": 0.6,
+  "chain_decay": 0.5,
+  "repair_share": 0.5,
+  "comment_severity": {
+    "question": 0.0,
+    "nit": 0.02,
+    "bug": 0.10,
+    "design": 0.20
+  },
+  "author_factor_when_others_comment": 1.25,
+  "reviewer_cap_per_unit": 0.5,
+  "confirmed_later_factor": 2.0,
+  "author_extra_when_warned": 0.25,
+  "approver_share_of_penalty": 0.2,
+  "min_confidence": 0.5,
+  "size_classes": {"S": 50, "M": 250, "L": 1000},
+  "min_units_person": 10,
+  "min_units_team": 30,
+  "window_days": 90,
+  "group_events_within_days": 21,
+  "fix_windows_days": [30, 90, 180, 365],
+  "delay_curve_days": [7, 14, 30, 60, 90, 180, 365],
+  "min_features_for_rate": 8,
+  "visible_change": {"throughput": 0.25, "fix_rate_points": 0.10},
+  "left_after_days": 90
+}
