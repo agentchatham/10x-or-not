@@ -421,7 +421,7 @@ def headline(model, weights):
     """Three numbers for the top of the report: the end of the analyzed period against its start.
 
     Throughput compares the last stretch of the period with the first one, for the team and per
-    person. Quality compares the first features with the latest ones that have been watched for a
+    person, and names the best stretch in between when it ran clearly above both. Quality compares the first features with the latest ones that have been watched for a
     whole fix window, so that new features are not taken for clean ones.
     """
     span = days(model.first, model.last) + 1
@@ -434,20 +434,40 @@ def headline(model, weights):
     end_exclusive = add_days(model.last, 1)
     spans = {"start": (model.first, add_days(model.first, stretch)),
              "end": (add_days(end_exclusive, -stretch), end_exclusive)}
-    sides = {}
-    for name, (start, end) in spans.items():
+
+    def side(start, end):
         units = model.between(start, end)
         features, people = model.features(units), len(model.people(units))
-        sides[name] = {"from": start, "to": add_days(end, -1), "features": features, "people": people,
-                       "features_per_month": rnd(features / (stretch / 30.0), 2),
-                       "features_per_person_month": rnd(features / people / (stretch / 30.0), 2) if people else None}
+        return {"from": start, "to": add_days(end, -1), "features": features, "people": people,
+                "features_per_month": rnd(features / (stretch / 30.0), 2),
+                "features_per_person_month": rnd(features / people / (stretch / 30.0), 2) if people else None}
+
+    sides = {name: side(start, end) for name, (start, end) in spans.items()}
+
+    # Two end points hide what happened between them. The same stretch is moved through the period
+    # in 30-day steps; where the best of them ran clearly above the end, the box says so.
+    between, cursor = [], add_days(model.first, 30)
+    while add_days(cursor, stretch) < end_exclusive:
+        between.append(side(cursor, add_days(cursor, stretch)))
+        cursor = add_days(cursor, 30)
+
+    def peak(key):
+        known = [s for s in between if s[key] is not None]
+        if not known or not sides["start"][key]:
+            return None
+        best = max(known, key=lambda s: s[key])
+        margin = 1 + weights.get("visible_change", {}).get("throughput", 0.25)
+        if best[key] < margin * max(sides["end"][key] or 0, sides["start"][key]):
+            return None
+        return dict(best, x=rnd(ratio(best[key], sides["start"][key]), 2))
+
     if sides["start"]["features"] >= least:
         out["throughput"] = {
             "x": rnd(ratio(sides["end"]["features_per_month"], sides["start"]["features_per_month"]), 2),
-            "start": sides["start"], "end": sides["end"]}
+            "start": sides["start"], "end": sides["end"], "peak": peak("features_per_month")}
         out["per_person"] = {
             "x": rnd(ratio(sides["end"]["features_per_person_month"], sides["start"]["features_per_person_month"]), 2),
-            "start": sides["start"], "end": sides["end"]}
+            "start": sides["start"], "end": sides["end"], "peak": peak("features_per_person_month")}
     else:
         out["reason"] = "only %d features in the first %d days, too few to compare with" % (sides["start"]["features"], stretch)
 

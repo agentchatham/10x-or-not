@@ -217,10 +217,12 @@ GLOSSARY = {
     "closes_issue": "Fixes that are linked to an issue in the tracker. The others were found and repaired without a "
                     "report.",
     "throughput_team": "Features per month in the last 90 days of the analyzed period, divided by features per month in "
-                       "its first 90 days. The number of people is ignored.",
+                       "its first 90 days. The number of people is ignored. When some 90 days in between ran clearly above "
+                       "both, the box names that peak, measured against the same start.",
     "throughput_person": "Features per person per month at the end of the period, divided by the same at its start. "
                          "People are the identities with at least one merged change in that part of the period; app "
-                         "accounts are left out. This is the main measure.",
+                         "accounts are left out. This is the main measure. When some 90 days in between ran clearly above "
+                         "both the start and the end, the box names that peak.",
     "quality_box": "The share of features that had no fix traced to them within 90 days of their merge. The last 90 days "
                    "are left out, because those features have not been watched long enough, so 'the end' here is the 90 "
                    "days before that. See 'needed a fix' in section 2 for how a fix is traced to a feature.",
@@ -425,7 +427,7 @@ font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:c
 .tile{border:1px solid var(--border);border-radius:8px;padding:10px 14px;display:flex;flex-direction:column}
 .tile .label{color:var(--ink2);font-size:13px}.tile .value{font-size:32px;font-weight:600;line-height:1.2}
 .tile .sub{color:var(--ink2);font-size:12px}
-.tiles.three{grid-template-columns:repeat(3,1fr);margin:0 0 6px}.tiles.three .value{font-size:44px}
+.tiles.three{grid-template-columns:repeat(3,1fr);margin:0 0 6px}.tile .peak{color:var(--ink);font-weight:600;margin-top:4px}.tiles.three .value{font-size:44px}
 @media (max-width:760px){.tiles.three{grid-template-columns:1fr}}
 .none{color:var(--ink2)}.sentence{font-size:16px;margin:0 0 12px}.members{margin:0 0 10px 38px;padding-left:16px;font-size:13px;color:var(--ink2)}.key.s3{background:var(--s3)}.key.s4{background:var(--s4)}.line.s4{stroke:var(--s4)}.dot.s4{fill:var(--s4)}.dot.s4.hollow{stroke:var(--s4)}.line.s3{stroke:var(--s3)}.dot.s3{fill:var(--s3)}.dot.s3.hollow{stroke:var(--s3)}.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:0 0 8px}.hero .tile .value{font-size:30px}.notes{color:var(--ink2);font-size:13px;margin:10px 0 0;padding-left:18px}
 details{margin-top:10px}summary{cursor:pointer;color:var(--ink2);font-size:13px}
@@ -520,10 +522,18 @@ def headline_boxes(head):
     if not head:
         return ""
 
-    def box(label, about, value, sub):
+    def box(label, about, value, sub, peak=None):
         return ('<div class="tile"><span class="label">%s%s</span><span class="value%s">%s</span>'
-                '<span class="sub">%s</span></div>' % (
-                    esc(label), info(about), "" if value else " none", esc(value or "not known"), esc(sub)))
+                '<span class="sub">%s</span>%s</div>' % (
+                    esc(label), info(about), "" if value else " none", esc(value or "not known"), esc(sub),
+                    '<span class="sub peak">%s</span>' % esc(peak) if peak else ""))
+
+    def peak(part, key, unit):
+        top = part.get("peak")
+        if not top:
+            return None
+        return "Peak in between: %s, in the %d days from %s (%s %s)" % (
+            times(top["x"]), head["stretch_days"], top["from"], fmt(top[key], 1), unit)
 
     def times(x):
         return None if x is None else "×%s" % (("%.1f" % x) if x < 10 else "%.0f" % x)
@@ -537,14 +547,16 @@ def headline_boxes(head):
     if team:
         boxes.append(box("Throughput, whole team", "throughput_team", times(team["x"]),
                          "%s features a month at the end, %s at the start"
-                         % (fmt(team["end"]["features_per_month"], 1), fmt(team["start"]["features_per_month"], 1))))
+                         % (fmt(team["end"]["features_per_month"], 1), fmt(team["start"]["features_per_month"], 1)),
+                         peak(team, "features_per_month", "features a month")))
     else:
         boxes.append(box("Throughput, whole team", "throughput_team", None, reason))
     if person and person["x"] is not None:
         boxes.append(box("Throughput per person", "throughput_person", times(person["x"]),
                          "%s features a person a month at the end (%d people), %s at the start (%d)"
                          % (fmt(person["end"]["features_per_person_month"], 1), person["end"]["people"],
-                            fmt(person["start"]["features_per_person_month"], 1), person["start"]["people"])))
+                            fmt(person["start"]["features_per_person_month"], 1), person["start"]["people"]),
+                         peak(person, "features_per_person_month", "features a person a month")))
     else:
         boxes.append(box("Throughput per person", "throughput_person", None, reason))
     if quality:

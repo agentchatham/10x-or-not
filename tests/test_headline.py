@@ -46,6 +46,42 @@ def a_year():
     return History(start + middle + end, 364)
 
 
+def a_spike():
+    """A year and a half by one person: a feature every 15 days, except days 180 to 269, one every 3 days."""
+    steady = [(d, "ana", []) for d in range(0, 540, 15) if not 180 <= d < 270]
+    spike = [(d, "ana", []) for d in range(180, 270, 3)]
+    return History(steady + spike, 539)
+
+
+class Peak(unittest.TestCase):
+    def test_a_rise_that_did_not_last_is_named(self):
+        head = score.headline(a_spike(), WEIGHTS)
+        # The end is where the start was: without the peak the box would say nothing happened.
+        self.assertEqual(head["throughput"]["x"], 1.0)
+        peak = head["throughput"]["peak"]
+        # 30 features in the 90 days from day 180, against 6 at the start.
+        self.assertEqual((peak["from"], peak["to"], peak["features"], peak["x"]), (date(180), date(269), 30, 5.0))
+        self.assertEqual(head["per_person"]["peak"]["x"], 5.0)
+        page = report.headline_boxes(head)
+        self.assertEqual(page.count('class="tile"'), 3)
+        self.assertEqual(page.count('class="sub peak"'), 2)
+        self.assertIn("Peak in between: ×5.0, in the 90 days from %s (10 features a month)" % date(180), page)
+
+    def test_when_the_end_is_the_best_for_the_team_there_is_no_team_peak(self):
+        head = score.headline(a_year(), WEIGHTS)
+        self.assertIsNone(head["throughput"]["peak"])
+        self.assertNotIn("features a month)", report.headline_boxes(head))
+        # Per person is its own question: in the middle one person alone merged 8 in 90 days (2.67 a
+        # month), more than each of the four at the end (2.0).
+        self.assertEqual(head["per_person"]["peak"]["x"], 2.67)
+
+    def test_a_small_bump_is_not_a_peak(self):
+        # One extra feature in the middle: 7 against 6, less than a quarter more.
+        steady = [(d, "ana", []) for d in range(0, 540, 15)] + [(200, "ana", [])]
+        head = score.headline(History(steady, 539), WEIGHTS)
+        self.assertIsNone(head["throughput"]["peak"])
+
+
 class Headline(unittest.TestCase):
     def test_the_end_of_the_period_against_its_start(self):
         head = score.headline(a_year(), WEIGHTS)
