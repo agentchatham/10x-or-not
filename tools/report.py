@@ -125,6 +125,9 @@ def chart(timeline, title, subtitle, series, events, unit_format=compact, top=No
         top_y = TOP - (18 if raised else 4)
         parts.append('<line class="event" x1="%.1f" x2="%.1f" y1="%d" y2="%.1f"/>' % (ex, ex, top_y, TOP + plot_h))
         parts.append('<text class="event-label" x="%.1f" y="%d" text-anchor="middle">%d</text>' % (ex, top_y - 4, event["n"]))
+        # The number alone says nothing: hovering it names the event. Drawn above the plot, so it
+        # does not take the pointer away from the weekly values.
+        parts.append('<rect class="ev" x="%.1f" y="%d" width="16" height="16" data-event="%d"/>' % (ex - 8, top_y - 16, event["n"]))
 
     ends = []
     for label, cls, data, hollow in series:
@@ -442,9 +445,10 @@ ol.events li{break-inside:avoid;margin:2px 0}ol.events .meta{font-size:12px}
 margin-left:3px;border:1px solid var(--axis);border-radius:50%;color:var(--ink2);font:italic 600 10px/1 Georgia,serif;
 cursor:help;vertical-align:1px;flex:none}
 .i:hover,.i:focus-visible,.i.on{background:var(--ink);border-color:var(--ink);color:var(--surface)}
+.ev{fill:transparent;cursor:help;pointer-events:all}
 .bubble{position:fixed;display:none;z-index:6;max-width:340px;background:var(--surface);color:var(--ink);
 border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.45;
-box-shadow:0 4px 16px rgba(0,0,0,.14);white-space:normal}
+box-shadow:0 4px 16px rgba(0,0,0,.14);white-space:pre-line}
 @media print{.i,.bubble{display:none}}
 """
 
@@ -479,10 +483,11 @@ charts.forEach(chart => {
 
 INFO_JS = """
 const glossary = JSON.parse(document.getElementById('glossary').textContent);
+const eventNames = JSON.parse(document.getElementById('events').textContent);
 const bubble = document.querySelector('.bubble');
 let pinned = null;
 function openInfo(el) {
-  bubble.textContent = glossary[el.dataset.info]; bubble.style.display = 'block';
+  bubble.textContent = el.dataset.event ? eventNames[el.dataset.event] : glossary[el.dataset.info]; bubble.style.display = 'block';
   const r = el.getBoundingClientRect(), w = bubble.offsetWidth, h = bubble.offsetHeight;
   const left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
   const top = r.bottom + 8 + h > innerHeight && r.top - 8 - h > 0 ? r.top - 8 - h : r.bottom + 8;
@@ -492,7 +497,7 @@ function closeInfo() {
   bubble.style.display = 'none';
   if (pinned) { pinned.classList.remove('on'); pinned = null; }
 }
-document.querySelectorAll('.i').forEach(el => {
+document.querySelectorAll('.i,.ev').forEach(el => {
   el.addEventListener('pointerenter', () => { if (!pinned) openInfo(el); });
   el.addEventListener('pointerleave', () => { if (!pinned) bubble.style.display = 'none'; });
   el.addEventListener('focus', () => { if (!pinned) openInfo(el); });
@@ -626,6 +631,7 @@ def build(results):
     def members_list(event):
         return "".join("<div><b>%s</b> %s</div>" % (esc(m["date"]), esc(m["title"])) for m in event["members"])
 
+    event_names = {str(e["n"]): "\n".join("%s  %s" % (m["date"], m["title"]) for m in e["members"]) for e in leads}
     event_list = "".join('<li value="%d">%s</li>' % (e["n"], members_list(e)) for e in leads)
     other_list = table(["Date", "Event", "Why it has no comparison"],
                        [[e["date"], e["title"], e.get("reason") or ""] for e in other], 3) if other else ""
@@ -755,7 +761,7 @@ def build(results):
         delay_panel,
         "<h2>3. Over time</h2>",
         '<p class="meta">Numbered lines are events; events within %d days of each other share a number, because their effects '
-        'cannot be told apart. The list is below the charts. Hover a chart for the week\'s values.</p>' % weights["group_events_within_days"],
+        'cannot be told apart. Hover a number for the event behind it; the list is below the charts. Hover a chart for the week\'s values.</p>' % weights["group_events_within_days"],
         "".join(charts),
         '<div class="panel"><h3>Events on the charts</h3><ol class="events">%s</ol>%s</div>' % (
             event_list, "<details><summary>%d other events</summary>%s</details>" % (len(other), other_list) if other else ""),
@@ -832,9 +838,10 @@ def build(results):
             '<meta name="viewport" content="width=device-width,initial-scale=1"><title>10x or not: %s</title>'
             '<style>%s</style></head><body><main>%s</main><div class="tip"></div><div class="bubble" role="tooltip"></div>'
             '<script type="application/json" id="months">%s</script>'
-            '<script type="application/json" id="glossary">%s</script><script>%s</script></body></html>') % (
+            '<script type="application/json" id="glossary">%s</script>'
+            '<script type="application/json" id="events">%s</script><script>%s</script></body></html>') % (
         esc(name), CSS, "".join(body), json.dumps(week_data).replace("</", "<\\/"),
-        json.dumps(GLOSSARY).replace("</", "<\\/"), JS + INFO_JS)
+        json.dumps(GLOSSARY).replace("</", "<\\/"), json.dumps(event_names).replace("<", "\\u003c"), JS + INFO_JS)
 
 
 def main(argv=None):

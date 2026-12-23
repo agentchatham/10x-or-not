@@ -128,6 +128,16 @@ class AnEventWithAVisibleChange(helpers.Case):
         written = re.search(r'<script type="application/json" id="glossary">(.*?)</script>', self.written).group(1)
         self.assertEqual(json.loads(written), report.GLOSSARY)
 
+    def test_hovering_an_event_number_on_a_chart_names_the_event(self):
+        names = json.loads(re.search(r'<script type="application/json" id="events">(.*?)</script>', self.written).group(1))
+        self.assertEqual(names["1"], "%s  Agents arrive\n%s  Skill added" % (day(90), day(111)))
+        # Every number drawn on every chart has a target to hover, and a name behind it.
+        drawn = re.findall(r'<text class="event-label"[^>]*>(\d+)</text>', self.written)
+        targets = re.findall(r'<rect class="ev"[^>]*data-event="(\d+)"/>', self.written)
+        self.assertTrue(drawn)
+        self.assertEqual(drawn, targets)
+        self.assertEqual(set(targets), set(names))
+
     def test_the_three_boxes_say_how_they_are_calculated(self):
         boxes = report.headline_boxes(self.results["headline"])
         self.assertEqual(boxes.count('class="i"'), 3)
@@ -212,7 +222,7 @@ class AnEventWithAVisibleChange(helpers.Case):
         self.assertEqual(outside_resources(self.written), [])
         self.assertTrue(self.page.startswith("<!doctype html>"))
         self.assertEqual(self.page.count("<style>"), 1)
-        self.assertEqual(len(re.findall(r"<script\b", self.page)), 3)   # the weekly values, the explanations, the code
+        self.assertEqual(len(re.findall(r"<script\b", self.page)), 4)   # weekly values, explanations, events, the code
 
     def test_the_default_place_for_the_report_is_beside_the_data(self):
         data = helpers.copy_data(self.data, self.tmp)
