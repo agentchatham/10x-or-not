@@ -1,5 +1,6 @@
 """report.py: one HTML file that needs nothing from outside, whatever the data looks like."""
 
+import json
 import os
 import re
 import unittest
@@ -13,14 +14,23 @@ import report  # noqa: E402
 import score  # noqa: E402
 
 
-def render(test, data, *score_args):
-    """Score and write the report. Returns (what report.py printed, the page)."""
+INFO = re.compile(r' <button type="button" class="i"[^>]*>i</button>')
+
+
+def render(test, data, *score_args, **options):
+    """Score and write the report. Returns (what report.py printed, the page).
+
+    The page comes back without the (i) buttons, so that a test can match a label and its value
+    as the reader sees them; `with_info=True` returns it as written.
+    """
     code, _ = quiet(score.main, ["--data", data] + list(score_args))
     test.assertEqual(code, 0)
     out = os.path.join(os.path.dirname(data), "report.html")
     code, printed = quiet(report.main, ["--data", data, "--out", out])
     test.assertEqual(code, 0)
-    return printed, helpers.read(out)
+    page = helpers.read(out)
+    test.assertEqual(outside_resources(page), [])
+    return printed, page if options.get("with_info") else INFO.sub("", page)
 
 
 def outside_resources(page):
@@ -92,8 +102,46 @@ class AnEventWithAVisibleChange(helpers.Case):
         quiet(score.main, ["--data", cls.data])
         cls.out = os.path.join(cls.class_tmp.name, "out.html")
         cls.code, cls.printed = quiet(report.main, ["--data", cls.data, "--out", cls.out])
-        cls.page = helpers.read(cls.out)
+        cls.written = helpers.read(cls.out)
+        cls.page = INFO.sub("", cls.written)
         cls.results = helpers.load(os.path.join(cls.data, "results.json"))
+
+    def test_every_measure_says_how_it_is_calculated(self):
+        def explained(label):
+            """The text behind the (i) that follows this label."""
+            found = re.search(re.escape(label) + r' <button type="button" class="i" aria-label="How this is calculated" '
+                                                 r'data-info="([^"]+)">i</button>', self.written)
+            self.assertIsNotNone(found, label)
+            return report.GLOSSARY[found.group(1)]
+
+        self.assertIn("at least half new behaviour", explained('<span class="label">Features merged'))
+        self.assertIn("at least half repair", explained('<span class="label">Fixes merged'))
+        self.assertIn("names the one at fault", explained('<span class="label">Features that needed a fix within 30 days'))
+        self.assertIn("divided by the same in the days before", explained('<span class="label">Throughput'))
+        self.assertIn("Features minus fixes", explained("<b>Net throughput</b>"))
+        # In a table the same words carry the same explanation as in the tiles.
+        self.assertEqual(explained('<th class="num">Fixes'), explained('<span class="label">Fixes merged'))
+        self.assertEqual(explained('<th class="num">Fix within 90 days'),
+                         explained('<span class="label">Features that needed a fix within 30 days'))
+        self.assertIn('<div class="bubble" role="tooltip"></div>', self.written)
+        # The texts are in the page once, however many labels point at them.
+        written = re.search(r'<script type="application/json" id="glossary">(.*?)</script>', self.written).group(1)
+        self.assertEqual(json.loads(written), report.GLOSSARY)
+
+    def test_the_three_boxes_say_how_they_are_calculated(self):
+        boxes = report.headline_boxes(self.results["headline"])
+        self.assertEqual(boxes.count('class="i"'), 3)
+        self.assertIn("The (i) next to a label says how that number is calculated.", boxes)
+
+    def test_only_measures_with_an_explanation_get_a_button(self):
+        for key in report.GLOSSARY:
+            self.assertRegex(key, r"^[a-z_]+$")
+            self.assertIn('data-info="%s"' % key, report.info(key))
+        self.assertEqual(report.info("no such measure"), "")
+        self.assertEqual(report.info(None), "")
+        # A header nobody explained gets no button, and every header that names one has its text.
+        self.assertEqual(report.header_info("Week of"), "")
+        self.assertEqual([h for h, key in report.HEADER_INFO.items() if key not in report.GLOSSARY], [])
 
     def test_the_summary_for_the_chat_carries_the_findings_unshortened(self):
         self.assertEqual((self.code, self.printed["ok"], self.printed["report"]), (0, True, self.out))
@@ -161,10 +209,10 @@ class AnEventWithAVisibleChange(helpers.Case):
         self.assertEqual(self.page.count("data-chart"), 5 + 1)   # five charts, and the script that finds them
 
     def test_the_page_is_one_file_that_fetches_nothing(self):
-        self.assertEqual(outside_resources(self.page), [])
+        self.assertEqual(outside_resources(self.written), [])
         self.assertTrue(self.page.startswith("<!doctype html>"))
         self.assertEqual(self.page.count("<style>"), 1)
-        self.assertEqual(len(re.findall(r"<script\b", self.page)), 2)   # the weekly values, and the code that shows them
+        self.assertEqual(len(re.findall(r"<script\b", self.page)), 3)   # the weekly values, the explanations, the code
 
     def test_the_default_place_for_the_report_is_beside_the_data(self):
         data = helpers.copy_data(self.data, self.tmp)
@@ -173,7 +221,7 @@ class AnEventWithAVisibleChange(helpers.Case):
             copy.write(source.read())
         code, printed = quiet(report.main, ["--data", data])
         self.assertEqual((code, printed["report"]), (0, os.path.join(data, "report.html")))
-        self.assertEqual(helpers.read(printed["report"]), self.page)
+        self.assertEqual(helpers.read(printed["report"]), self.written)
 
 
 class PullRequestsWithTextThatLooksLikeMarkup(helpers.Case):
