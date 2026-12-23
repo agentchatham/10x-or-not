@@ -30,6 +30,16 @@ def days(first, second):
     return (parse_day(second) - parse_day(first)).days
 
 
+def hours(first, second):
+    """Hours between two timestamps as the provider gives them, or None when either is missing."""
+    if not first or not second:
+        return None
+    stamps = [datetime.datetime.fromisoformat(t.replace("Z", "+00:00")) for t in (first, second)]
+    if (stamps[0].tzinfo is None) != (stamps[1].tzinfo is None):
+        stamps = [t.replace(tzinfo=None) for t in stamps]
+    return max((stamps[1] - stamps[0]).total_seconds() / 3600.0, 0.0)
+
+
 def add_days(date, count):
     return (parse_day(date) + datetime.timedelta(days=count)).isoformat()
 
@@ -70,6 +80,9 @@ class Model:
             unit["changed"] = max(unit["added"] + unit["deleted"] - 2 * unit["self_replaced"], 0)
             unit["agents"] = json.loads(unit["agents"] or "{}")
             unit["issues"] = json.loads(unit["issues"] or "[]")
+            # How long a pull request was open. Units without one have no opening to count from.
+            unit["hours_open"] = hours(unit["created_at"], unit["merged_at"]) if unit["kind"] == "pr" else None
+            unit["hours_to_review"] = None
             # Scores are kept for every identity; only people count as people.
             unit["service"] = bool(is_service(unit["author"] or "") or is_agent(unit["author"] or "")
                                    or (unit["kind"] == "pr" and unit["author_is_bot"])
@@ -142,6 +155,10 @@ class Model:
             if not unit or row["is_bot"] or is_service(reviewer or "") or reviewer == unit["login"]:
                 continue
             self.reviewers[row["unit_id"]].add(reviewer)
+            # The first word from a person other than the author, while the pull request was still open.
+            wait = hours(unit["created_at"], row["submitted_at"]) if unit["kind"] == "pr" else None
+            if wait is not None and unit["hours_open"] is not None and wait <= unit["hours_open"]:
+                unit["hours_to_review"] = wait if unit["hours_to_review"] is None else min(unit["hours_to_review"], wait)
             if row["state"] == "APPROVED":
                 self.approvers[row["unit_id"]].add(reviewer)
 
@@ -302,6 +319,13 @@ class Model:
     def draft(self, units, key="draft"):
         return wavg([(u[key], math.log2(u["changed"] + 2)) for u in units if u[key] is not None])
 
+    def waiting(self, units, key="hours_open"):
+        """Median days from the opening of a pull request to its merge (or to its first review)."""
+        known = [u[key] for u in units if u.get(key) is not None]
+        if len(known) < self.w["min_features_for_rate"]:
+            return None
+        return statistics.median(known) / 24.0
+
     def features(self, units):
         """Feature units, with those linked to the same issue counted once."""
         groups = set()
@@ -413,6 +437,11 @@ def summarize(model, units, window, span_days):
         "outcome_all_time": rnd(model.quality(units)),
         "draft": rnd(model.draft(units)),
         "median_size": statistics.median([u["changed"] for u in units]) if units else None,
+        "days_open": rnd(model.waiting(units), 2),
+        "days_to_review": rnd(model.waiting(units, "hours_to_review"), 2),
+        "reviewed_share": rnd(sum(1 for u in units if u.get("hours_to_review") is not None)
+                              / sum(1 for u in units if u.get("hours_open") is not None), 3)
+        if any(u.get("hours_open") is not None for u in units) else None,
         "agent_share": rnd(sum(1 for u in units if u["agents"]) / len(units)) if units else None,
     }
 
@@ -541,6 +570,8 @@ def weekly(model, weights):
                         for k, v in model.densities(rolling).items()},
             "draft": rnd(model.draft(rolling)) if len(rolling) >= weights["min_features_for_rate"] else None,
             "median_size": statistics.median([u["changed"] for u in rolling]) if len(rolling) >= weights["min_features_for_rate"] else None,
+            "days_open": rnd(model.waiting(rolling), 2),
+            "days_to_review": rnd(model.waiting(rolling, "hours_to_review"), 2),
             "agent_share": rnd(sum(1 for u in rolling if u["agents"]) / len(rolling)) if rolling else None,
         })
         cursor = nxt

@@ -214,6 +214,11 @@ class AnEventWithAVisibleChange(helpers.Case):
         self.assertIn("<b>reduced</b><span>analysis mode</span>", page)
         self.assertIn("Is the number of people right? 2 people have at least one change.", page)
 
+    def test_without_a_provider_there_is_no_chart_of_time_open(self):
+        self.assertNotIn("How long a pull request is open", self.page)
+        self.assertNotIn("a pull request was open for", self.page)
+        self.assertIsNone(self.results["totals"]["days_open"])
+
     def test_without_a_provider_there_is_no_first_draft_chart(self):
         self.assertNotIn('aria-label="First-draft quality"', self.page)
         self.assertEqual(self.page.count("data-chart"), 5 + 1)   # five charts, and the script that finds them
@@ -279,6 +284,27 @@ class PullRequestsWithTextThatLooksLikeMarkup(helpers.Case):
         helpers.answer(self.data, self.tmp, second[1:2], depth="repeat", source="strong model")
         comment_id = helpers.rows(self.data, "SELECT id FROM comments")[0][0]
         helpers.answer(self.data, self.tmp, [{"id": comment_id, "severity": "bug", "confidence": 0.9}])
+
+    def test_how_long_a_pull_request_was_open(self):
+        _, page = render(self, self.data, "--weights", self.weights)
+        totals = helpers.load(os.path.join(self.data, "results.json"))["totals"]
+        # Open for three days, one day and one day: the median is one day.
+        self.assertEqual(totals["days_open"], 1.0)
+        # Only the first was reviewed by someone else, two days and two hours after it was opened.
+        self.assertEqual(totals["days_to_review"], round(50 / 24.0, 2))
+        self.assertEqual(totals["reviewed_share"], round(1 / 3.0, 3))
+        self.assertIn("<b>How long a pull request is open</b>", page)
+        self.assertIn("to first review", page)
+        # Short waits are said in hours, long ones in days.
+        self.assertEqual([report.duration(v) for v in (None, 0.09, 1.0, 2.0, 2.89)], ["–", "2.2 h", "24 h", "2 days", "2.9 days"])
+        self.assertIn("median hours, pull requests merged", page)
+
+    def test_without_pull_requests_nothing_is_said_about_waiting(self):
+        self.assertIsNone(score.hours(None, at(0)))
+        self.assertIsNone(score.hours(at(0), None))
+        self.assertEqual(score.hours("2024-01-01T10:00:00Z", "2024-01-02T16:00:00+00:00"), 30.0)
+        # A clock that ran backwards is not a negative wait.
+        self.assertEqual(score.hours(at(1), at(0)), 0.0)
 
     def test_with_everything_classified(self):
         self.classify_everything()

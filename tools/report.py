@@ -235,6 +235,12 @@ GLOSSARY = {
                "Counting against lines and time makes a large feature comparable with a small one, and a new one with "
                "an old one.",
     "median_size": "The median number of lines added plus removed per merged change.",
+    "days_open": "The median time from the moment a pull request was opened to the moment it was merged. Time "
+                 "spent as a draft counts. Changes that did not come through a pull request are left out. When code is "
+                 "written faster but this does not move, writing was not what the team was waiting for.",
+    "days_to_review": "The median time from the opening of a pull request to the first review by a person other than its "
+                      "author. Reviews by bots do not count, and pull requests merged without such a review are "
+                      "left out.",
     "agent_trace": "The share of these changes that carry an explicit trace of a coding agent: a co-author line, an agent "
                    "or app account, a mark in the pull request. Agents are never guessed from style, so help that left "
                    "no trace counts as human.",
@@ -267,6 +273,7 @@ HEADER_INFO = {
     "Changes": "change", "Features": "feature", "Fixes": "fix", "Net": "net", "Net of fixes": "net",
     "Throughput": "throughput_event", "Features that needed a fix": "needed_fix",
     "Fixes per 1000 lines per month": "density", "First draft": "first_draft", "Median size": "median_size",
+    "Open until merge": "days_open", "Until first review": "days_to_review",
     "With agent trace": "agent_trace", "To date": "to_date", "Origin named": "origin_named",
     "Median age of repaired code": "repaired_age", "Close a reported issue": "closes_issue",
     "Repair points": "repair_points", "Review points": "review_points", "Confirmed later": "confirmed_later",
@@ -310,10 +317,24 @@ def rate_pair(before, after, window):
     return "%s → %s" % (pct(before["fix_rate"][key]["rate"]), pct(after["fix_rate"][key]["rate"]))
 
 
+def duration(value):
+    """A wait given in days, said in hours while it is short."""
+    if value is None:
+        return "–"
+    if value < 2:
+        return "%s h" % fmt(float(value) * 24, 1)
+    return "%s days" % fmt(float(value), 1)
+
+
 def side(summary):
-    return "%s changes: %s features, %s fixes; %s people; median size %s lines" % (
+    text = "%s changes: %s features, %s fixes; %s people; median size %s lines" % (
         fmt(summary["units"]), fmt(summary["features"]), fmt(summary["fixes"]), fmt(summary["people"]),
         fmt(summary["median_size"], 0))
+    if summary.get("days_open") is not None:
+        text += "; a pull request was open for %s (median)" % duration(summary["days_open"])
+        if summary.get("days_to_review") is not None:
+            text += ", %s to its first review" % duration(summary["days_to_review"])
+    return text
 
 
 def event_title(event):
@@ -345,13 +366,16 @@ def event_card(event, windows):
         '<div class="tiles">'
         '<div class="tile"><span class="label">Throughput%s</span><span class="value">%s</span>'
         '<span class="sub">features per person per month: %s → %s</span>'
-        '<span class="sub">net of fixes (features minus fixes, whole team): %s · features, whole team: %s</span></div>'
+        '<span class="sub">net of fixes (features minus fixes, whole team): %s · features, whole team: %s</span>%s</div>'
         '<div class="tile"><span class="label">%s%s</span><span class="value">%s</span>'
         '<span class="sub">%s</span>'
         '<span class="sub">fixes per feature: %s → %s · first draft%s: %s → %s</span></div>'
         '</div>') % (
         info("throughput_event"), times(comparison["throughput_x"]), fmt(before["features_per_person_month"], 1), fmt(after["features_per_person_month"], 1),
         times(comparison.get("net_x")), times(comparison.get("features_x")),
+        '<span class="sub">a pull request was open for (median)%s: %s → %s</span>' % (
+            info("days_open"), duration(before["days_open"]), duration(after["days_open"]))
+        if before.get("days_open") is not None and after.get("days_open") is not None else "",
         esc(label), info("needed_fix"), esc(big),
         esc(" · ".join("within %d days: %s" % (w, rate_pair(before, after, w)) for w in others)),
         fmt(before["fixes_per_feature"]), fmt(after["fixes_per_feature"]), info("first_draft"),
@@ -601,6 +625,13 @@ def build(results):
     def percent(values):
         return [None if v is None else v * 100 for v in values]
 
+    # Waiting is drawn in hours where pull requests are merged within days, in days otherwise.
+    waits = [w["days_open"] for w in weeks if w.get("days_open") is not None]
+    wait_unit, wait_scale = ("hours", 24.0) if waits and max(waits) < 3 else ("days", 1.0)
+
+    def scaled(value):
+        return None if value is None else value * wait_scale
+
     charts = [
         chart(timeline, "Features and fixes", "merged per week", [
             ("features", "s1", [w["features"] for w in weeks], partial),
@@ -630,14 +661,24 @@ def build(results):
             ("lines", "s1", [w["project_lines"] for w in weeks], None)], leads),
         chart(timeline, "Change size", "median lines changed per merged change; four weeks up to each point", [
             ("lines", "s1", [w["median_size"] for w in weeks], None)], leads, about="median_size"),
-    ]
+    ] + ([] if not waits else [
+        chart(timeline, "How long a pull request is open",
+              "median %s, pull requests merged in the four weeks up to each point" % wait_unit, [
+            ("to merge", "s1", [scaled(w.get("days_open")) for w in weeks], None),
+            ("to first review", "s2", [scaled(w.get("days_to_review")) for w in weeks], None)], leads,
+            unit_format=lambda v: ("%.1f" % v).rstrip("0").rstrip("."),
+            note="From opening to merge, and from opening to the first review by a person other than the author. If "
+                 "throughput does not rise when code gets cheaper to write, look here: the time may be going to "
+                 "waiting, not writing.", about="days_open"),
+    ])
     week_data = [{
         "week": w["week"], "x": round(timeline.points[i], 1),
         "rows": [["Features", fmt(w["features"])], ["Fixes", fmt(w["fixes"])], ["Net", fmt(w["net"])],
                  ["Changes", fmt(w["units"])]]
                 + [["Needed a fix within %d days" % window, pct(w["fix_rate"][str(window)])] for window in windows]
                 + [["First draft", fmt(w["draft"], 2)], ["Project lines", fmt(w["project_lines"])],
-                   ["Median change size", fmt(w["median_size"], 0)]],
+                   ["Median change size", fmt(w["median_size"], 0)],
+                   ["Open until merge", duration(w.get("days_open"))], ["Until first review", duration(w.get("days_to_review"))]],
     } for i, w in enumerate(weeks)]
 
     def members_list(event):
@@ -778,10 +819,11 @@ def build(results):
         '<div class="panel"><h3>Events on the charts</h3><ol class="events">%s</ol>%s</div>' % (
             event_list, "<details><summary>%d other events</summary>%s</details>" % (len(other), other_list) if other else ""),
         "<details><summary>Weekly values as a table</summary>%s</details>" % table(
-            ["Week of", "Changes", "Features", "Fixes", "Net"] + rate_headers + ["First draft", "Project lines", "Median size"],
+            ["Week of", "Changes", "Features", "Fixes", "Net"] + rate_headers + ["First draft", "Project lines", "Median size", "Open until merge", "Until first review"],
             [[w["week"] + (" *" if w["partial"] else ""), w["units"], w["features"], w["fixes"], w["net"]]
              + [pct(w["fix_rate"][str(window)]) for window in windows]
-             + [fmt(w["draft"], 2), fmt(w["project_lines"]), fmt(w["median_size"], 0)] for w in weeks]),
+             + [fmt(w["draft"], 2), fmt(w["project_lines"]), fmt(w["median_size"], 0),
+                duration(w.get("days_open")), duration(w.get("days_to_review"))] for w in weeks]),
         "<h2>4. Events after which something changed</h2>",
         '<p class="meta">Each compares the %d days after with the %d days before. A card is shown when throughput moved by at '
         'least %d%% or the share of features needing a fix moved by at least %d points. Throughput and quality are two '
