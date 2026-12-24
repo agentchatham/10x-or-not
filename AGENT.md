@@ -268,6 +268,11 @@ Give the user the path to the HTML file, and in the chat, in this order:
 
 - Accounts that are one person:
   `python3 TOOL/tools/identities.py merge --data DATA "<keep>" "<other>" [...]`
+- An ordinary account that is in fact a coding agent (the team runs its agent
+  under a user account, and the user or the team's own public statement says
+  so): `python3 TOOL/tools/identities.py agent --data DATA "<account>"`, then
+  `events.py detect` again. Its pull requests then carry an agent trace and it
+  is not counted as a person. Never decide this from the account's name alone.
 - An event the user names:
   `python3 TOOL/tools/events.py add --data DATA --date YYYY-MM-DD --type TYPE --title "..."`
 - Agents used since a date, with no trace: add it as an event of type

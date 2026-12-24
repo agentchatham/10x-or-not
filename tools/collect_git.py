@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from common import (  # noqa: E402
-    day, is_agent, is_excluded_path, is_service, model_name, open_db, run, set_meta,
+    day, is_agent, is_excluded_path, is_service, model_name, get_meta, open_db, run, set_meta,
 )
 
 SEP, TRAILER_SEP, END = "\x01", "\x02", "\x03"
@@ -313,6 +313,11 @@ def roll_up(db):
     # The name someone commits under and the account they open pull requests with
     # are one person when nearly all commits under that name sit in that account's
     # pull requests.
+    # Accounts the user said are agents (identities.py agent) are treated as app accounts are.
+    for account in get_meta(db, "agent_accounts", []):
+        db.execute("UPDATE units SET author_is_bot=1 WHERE kind='pr' AND login=?", (account,))
+        for table in ("reviews", "comments"):
+            db.execute("UPDATE %s SET is_bot=1 WHERE author=?" % table, (account,))
     logins = {u["id"]: u["login"] for u in db.execute("SELECT id, login FROM units WHERE kind='pr' AND author_is_bot=0")}
     seen = collections.defaultdict(collections.Counter)
     for unit_id, commits in per_unit.items():

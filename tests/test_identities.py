@@ -95,5 +95,46 @@ class Identities(helpers.Case):
         self.assertEqual(self.run_tool("list")[1]["merged"], {"Ana": "Bora"})
 
 
+class AnAccountThatIsAnAgent(helpers.Case):
+    """A team runs its coding agent under an ordinary account. Told so, the tool treats it as an app account."""
+
+    def setUp(self):
+        super().setUp()
+        history = helpers.History(os.path.join(self.tmp, "repo"))
+        who = ["Ana", "robo", "robo", "Ana"]
+        for index, name in enumerate(who):
+            history.commit("change %d" % index, {"f%d.py" % index: lines("x", 3)}, name=name, date=at(index))
+        shas = history.build()
+        self.repo, self.data = history.path, os.path.join(self.tmp, "data")
+        prs = [helpers.pull_request(index + 1, sha, "change %d" % index, author=who[index].lower(),
+                                    created=at(index, 8), merged=at(index, 10))
+               for index, sha in enumerate(shas)]
+        self.assertEqual(helpers.collect_prs(self.data, prs)[0], 0)
+        self.assertEqual(helpers.collect(self.data, self.repo)[0], 0)
+
+    def scored(self):
+        code, out = quiet(score.main, ["--data", self.data])
+        self.assertEqual(code, 0)
+        return helpers.load(os.path.join(self.data, "results.json"))
+
+    def test_its_pull_requests_carry_a_trace_and_it_is_not_a_person(self):
+        before = self.scored()
+        self.assertEqual(before["totals"]["people"], 2)
+        self.assertEqual(before["totals"]["agent_share"], 0.0)
+        code, out = quiet(identities.main, ["agent", "--data", self.data, "robo"])
+        self.assertEqual((code, out["agent_accounts"], out["pull_requests_marked"]), (0, ["robo"], 2))
+        after = self.scored()
+        self.assertEqual(after["totals"]["people"], 1)
+        self.assertEqual(after["totals"]["agent_share"], 0.5)
+        self.assertEqual(after["totals"]["units"], before["totals"]["units"])
+        # Collecting the history again keeps what the user said.
+        self.assertEqual(helpers.collect(self.data, self.repo)[0], 0)
+        self.assertEqual(self.scored()["totals"]["agent_share"], 0.5)
+
+    def test_an_account_that_opened_nothing_is_refused(self):
+        code, out = quiet(identities.main, ["agent", "--data", self.data, "nobody"])
+        self.assertEqual((code, out["ok"]), (1, False))
+
+
 if __name__ == "__main__":
     unittest.main()
