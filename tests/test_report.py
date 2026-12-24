@@ -10,6 +10,7 @@ from helpers import at, comment, day, lines, pull_request, quiet, review, thread
 
 import common  # noqa: E402  (helpers puts tools/ on the path)
 import events  # noqa: E402
+import pages  # noqa: E402
 import report  # noqa: E402
 import score  # noqa: E402
 
@@ -393,6 +394,102 @@ class AlmostNothing(helpers.Case):
         # The count of commits is of the whole history; the dates are of what was analyzed.
         self.assertEqual(printed["recognized"][0], "2 commits on main in its whole history; the changes analyzed "
                          "were merged from %s to %s." % (day(100), day(100)))
+
+
+class Anonymized(helpers.Case):
+    """The comparison history written for others to see: Ana and Bora must not appear in any form."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.repo, cls.data = helpers.comparison_history(cls.class_tmp.name)
+        helpers.comparison_events(cls.data)
+        for when, title, extra in ((30, "Bora joined", ["--type", "person_joined", "--subject", "Bora"]),
+                                   (40, "ana@example.com takes over reviews from Bora", ["--type", "process"])):
+            quiet(events.main, ["add", "--data", cls.data, "--date", day(when), "--title", title] + extra)
+        quiet(score.main, ["--data", cls.data])
+        cls.plain_out = os.path.join(cls.class_tmp.name, "plain.html")
+        _, cls.plain_printed = quiet(report.main, ["--data", cls.data, "--out", cls.plain_out])
+        cls.plain = helpers.read(cls.plain_out)
+        cls.pages = os.path.join(cls.class_tmp.name, "pages")
+        os.makedirs(cls.pages)
+        cls.out = os.path.join(cls.pages, "example.html")
+        cls.code, cls.printed = quiet(report.main, ["--data", cls.data, "--out", cls.out, "--anonymize"])
+        cls.page = helpers.read(cls.out)
+
+    def identities(self):
+        found = set()
+        for sql in ("SELECT author FROM units", "SELECT login FROM units", "SELECT author_name FROM commits",
+                    "SELECT author_email FROM commits"):
+            found.update(row[0] for row in helpers.rows(self.data, sql) if row[0])
+        return found
+
+    def test_no_name_login_or_email_from_the_data_is_in_the_page(self):
+        identities = self.identities()
+        self.assertLessEqual({"Ana", "Bora", "ana@example.com", "bora@example.com"}, identities)
+        for identity in identities:
+            pattern = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(identity), re.IGNORECASE)
+            # The plain report does name them, so the search below can find a name when there is one.
+            if "@" not in identity:
+                self.assertRegex(self.plain, pattern)
+            self.assertNotRegex(self.page, pattern)
+        self.assertNotIn("example.com", self.page)
+
+    def test_people_are_labelled_by_volume_and_the_same_everywhere(self):
+        self.assertEqual(self.code, 0)
+        self.assertTrue(self.printed["anonymized"])
+        self.assertIn("<td>Contributor A</td>", self.page)
+        self.assertIn("<td>Contributor B</td>", self.page)
+        self.assertNotIn("Contributor C", self.page)
+        # Bora, by name in the title and as the subject of the event, and Ana by her address in free text.
+        who = re.search(r"(Contributor [AB]) joined", self.page).group(1)
+        other = "Contributor B" if who == "Contributor A" else "Contributor A"
+        self.assertIn("%s takes over reviews from %s" % (other, who), self.page)
+        self.assertIn("People are not named in this report", self.page)
+        self.assertNotIn("People are not named in this report", self.plain)
+
+    def test_numbers_for_the_team_do_not_change(self):
+        for key in ("headline", "whole_history", "recognized", "not_recognized_or_missing"):
+            self.assertEqual(self.printed[key], self.plain_printed[key])
+        boxes = re.compile(r'<div class="tiles three">.*?</div><p class="meta">', re.DOTALL)
+        self.assertEqual(boxes.search(self.page).group(0), boxes.search(self.plain).group(0))
+        self.assertEqual(re.findall(r"<polyline[^>]*>", self.page), re.findall(r"<polyline[^>]*>", self.plain))
+
+    def test_single_changes_are_not_listed(self):
+        self.assertIn("Changes that lost the most lines to repairs", self.plain)
+        self.assertNotIn("Changes that lost the most lines to repairs", self.page)
+
+    def test_the_folder_the_repository_was_in_is_not_given_away(self):
+        self.assertNotIn(os.path.dirname(self.repo), self.page)
+        self.assertEqual(outside_resources(self.page), [])
+
+    def test_labels_run_past_the_alphabet(self):
+        self.assertEqual([report.label(i) for i in (0, 25, 26, 27, 701, 702)],
+                         ["Contributor " + x for x in ("A", "Z", "AA", "AB", "ZZ", "AAA")])
+
+    def test_a_name_that_is_also_a_word_of_the_report_does_not_garble_it(self):
+        results = helpers.load(os.path.join(self.data, "results.json"))
+        results["people"].append(dict(results["people"][0], person="commit", units=1))
+        out = report.anonymize(results)
+        self.assertEqual(out["findings"], results["findings"])
+        self.assertNotIn("commit", [p["person"] for p in out["people"]])
+
+    def test_the_index_lists_anonymized_reports_and_refuses_the_others(self):
+        code, printed = quiet(pages.main, ["--pages", self.pages])
+        self.assertEqual((code, printed["reports"]), (0, ["example.html"]))
+        index = helpers.read(os.path.join(self.pages, "index.html"))
+        results = helpers.load(os.path.join(self.data, "results.json"))
+        self.assertIn('<a href="example.html">repo</a></td><td>%s to %s</td><td>%s</td>' % (
+            results["first"], results["last"], results["generated"]), index)
+        # Running it again does not list the index itself.
+        self.assertEqual(quiet(pages.main, ["--pages", self.pages])[1]["reports"], ["example.html"])
+        folder = os.path.join(self.tmp, "pages")
+        os.makedirs(folder)
+        with open(self.plain_out, encoding="utf-8") as source, open(os.path.join(folder, "named.html"), "w", encoding="utf-8") as copy:
+            copy.write(source.read())
+        code, printed = quiet(pages.main, ["--pages", folder])
+        self.assertEqual((code, printed["names_people"]), (1, ["named.html"]))
+        self.assertFalse(os.path.exists(os.path.join(folder, "index.html")))
 
 
 if __name__ == "__main__":

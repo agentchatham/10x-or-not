@@ -22,6 +22,14 @@ group, because their effects cannot be told apart.
 The two numbers are never merged into one. Whether the quality you got is worth
 the throughput you gained is your call.
 
+## Examples
+
+Reports for a few public repositories, as the tool wrote them:
+https://agentchatham.github.io/10x-or-not/
+
+People are not named in them. A published report is written with
+`report.py --anonymize`, which shows each person as "Contributor A", "B", ...
+
 ## Requirements
 
 - **git**

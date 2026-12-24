@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Turn results.json into one self-contained HTML report.
 
-Usage: report.py --data DIR [--out FILE]
+Usage: report.py --data DIR [--out FILE] [--anonymize]
 
 The file needs no server, no network and no library. Also prints the summary
 the agent relays in chat: what was recognized and what could not be.
+
+--anonymize writes a report that can be shown to others: every person becomes
+"Contributor A", "B", ... by volume of changes, and the list of single changes
+is left out. Numbers for the team do not change.
 """
 
 import argparse
@@ -14,11 +18,12 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import parse_day  # noqa: E402
+from common import is_agent, is_service, parse_day  # noqa: E402
 
 W, H = 960, 200
 LEFT, RIGHT, TOP, BOTTOM = 56, 96, 38, 26
@@ -410,6 +415,187 @@ def event_card(event, windows):
         "".join(details), evidence))
 
 
+def label(index):
+    """0 -> Contributor A, 25 -> Z, 26 -> AA."""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(65 + rest) + letters
+    return "Contributor " + letters
+
+
+def known_identities(results, data=None):
+    """Every way a person is written, in the results and in the collected data.
+
+    Returns (groups, volume): groups maps each name, login and email to one key per person, volume
+    is that person's number of changes. App and agent accounts are not people and are left out.
+    """
+    parent, volume, not_people = {}, {}, set()
+
+    def find(name):
+        parent.setdefault(name, name)
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def same(*names):
+        names = [n for n in names if n]
+        for name in names:
+            parent[find(name)] = find(names[0])
+
+    for person in results.get("people", []):
+        if person.get("is_person", True):
+            same(person["person"])
+            volume[person["person"]] = person.get("units", 0)
+        else:
+            not_people.add(person["person"])
+    for event in results.get("events", []):
+        # Only who joined or left is a person; the subject of other events is a file or a tool.
+        if event.get("type") in ("person_joined", "person_left"):
+            same(event.get("subject"))
+        same((event.get("onboarded_by") or {}).get("person"))
+        for person in event.get("people") or []:
+            same(person["person"])
+    for change in results.get("worst", []):
+        same(change.get("author"))
+
+    path = os.path.join(data, "10x.db") if data else None
+    if path and os.path.exists(path):
+        db = sqlite3.connect(path)
+        try:
+            for login, author, bot, count in db.execute(
+                    "SELECT login, author, MAX(author_is_bot), SUM(landed) FROM units GROUP BY 1, 2"):
+                if bot:
+                    not_people.update(n for n in (login, author) if n)
+                    continue
+                same(author, login)
+                if author:
+                    volume[author] = volume.get(author, 0) + (count or 0)
+            for name, email in db.execute("SELECT DISTINCT author_name, author_email FROM commits"):
+                same(name, email)
+            for table in ("reviews", "comments"):
+                for author, bot in db.execute("SELECT author, MAX(is_bot) FROM %s GROUP BY 1" % table):
+                    if bot:
+                        not_people.add(author)
+                    else:
+                        same(author)
+            row = db.execute("SELECT value FROM meta WHERE key='aliases'").fetchone()
+            for other, keep in (json.loads(row[0]) if row else {}).items():
+                same(keep, other)
+        finally:
+            db.close()
+
+    def is_account(name):
+        return name in not_people or is_service(name) or is_agent(name) or name.endswith("[bot]")
+
+    groups = {}
+    for name in parent:
+        members = groups.setdefault(find(name), [])
+        members.append(name)
+    out, totals = {}, {}
+    for key, members in groups.items():
+        # A person who shares a name or an address with an app account is still a person; the account is not.
+        people = [m for m in members if not is_account(m)]
+        for member in people:
+            out[member] = key
+        if people:
+            totals[key] = max(volume.get(m, 0) for m in members)
+    return out, totals
+
+
+def own_words():
+    """The words this tool writes itself, taken from its own source."""
+    words = set()
+    folder = os.path.dirname(os.path.abspath(__file__))
+    for name in os.listdir(folder):
+        if name.endswith(".py"):
+            with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                words.update(re.findall(r"[a-z0-9]+", handle.read().lower()))
+    return words
+
+
+def replacer(names):
+    """A function that replaces every one of `names` in a text, whole words only."""
+    if not names:
+        return lambda text: text
+    lookup = {name.lower(): text for name, text in names.items()}
+    # Longest first, so that an address is replaced whole and not by the login inside it.
+    pattern = re.compile(r"(?<![\w-])(%s)(?![\w-])" % "|".join(
+        re.escape(name) for name in sorted(names, key=len, reverse=True)), re.IGNORECASE)
+    return lambda text: pattern.sub(lambda found: lookup[found.group(1).lower()], text)
+
+
+def anonymize(results, data=None):
+    """The same results with every person replaced by a stable label, the busiest first.
+
+    Where the results hold a name as a name (a row of the people table, who joined), it is always
+    replaced. Everywhere else the text is searched for every known name, login and email, except
+    names that are also words this tool writes itself ("commit", "is"): replacing those would
+    garble its own sentences. The changes listed one by one are dropped: a pull request number
+    names its author as surely as a login does.
+    """
+    groups, totals = known_identities(results, data)
+    order = sorted(totals, key=lambda key: (-totals[key], key))
+    labels = {key: label(index) for index, key in enumerate(order)}
+    names = {name: labels[key] for name, key in groups.items()}
+    provider = results.get("provider") or {}
+    # The repository's own name is not a person, even when an account is called the same.
+    own = own_words() | {(provider.get(key) or "").lower() for key in ("owner", "name", "provider")}
+    in_text = replacer({name: text for name, text in names.items() if name.lower() not in own})
+
+    def scrub(value):
+        if isinstance(value, str):
+            return in_text(value)
+        if isinstance(value, list):
+            return [scrub(item) for item in value]
+        if isinstance(value, dict):
+            return {key: scrub(item) for key, item in value.items()}
+        return value
+
+    def person(entry):
+        return dict(entry, person=names.get(entry["person"], entry["person"]))
+
+    out = dict(results)
+    out["people"] = [dict(scrub(p), **person(p)) for p in results.get("people", [])]
+    # "ana joined": the title is written from the subject, so the subject is replaced in it whatever it is.
+    joined = {e["subject"] for e in results.get("events", [])
+              if e.get("type") in ("person_joined", "person_left") and e.get("subject") in names}
+    subjects = replacer({name: names[name] for name in joined})
+
+    def titled(entry):
+        entry = dict(entry)
+        for key in ("title", "reason"):
+            if isinstance(entry.get(key), str):
+                entry[key] = subjects(entry[key])
+        if entry.get("overlaps"):
+            entry["overlaps"] = [subjects(title) for title in entry["overlaps"]]
+        return entry
+
+    events = []
+    for event in results.get("events", []):
+        entry = titled(event)
+        if event.get("members"):
+            entry["members"] = [titled(member) for member in event["members"]]
+        entry = scrub(entry)
+        if event.get("subject") in joined:
+            entry["subject"] = names[event["subject"]]
+        if event.get("people"):
+            entry["people"] = [dict(scrub(p), **person(p)) for p in event["people"]]
+        if event.get("onboarded_by"):
+            entry["onboarded_by"] = dict(scrub(event["onboarded_by"]), **person(event["onboarded_by"]))
+        events.append(entry)
+    out["events"] = events
+    for key, value in results.items():
+        if key not in ("provider", "weights", "repo", "people", "events", "worst"):
+            out[key] = scrub(value)
+    out["repo"] = dict(results.get("repo") or {}, repo=os.path.basename((results.get("repo") or {}).get("repo") or ""))
+    out["worst"] = []
+    out["anonymized"] = True
+    return out
+
+
 CSS = """
 :root{color-scheme:light;--page:#f9f9f7;--surface:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;
 --grid:#e1e0d9;--axis:#c3c2b7;--border:rgba(11,11,11,.10);--s1:#2a78d6;--s2:#eb6834;--s3:#1baf7a;--s4:#eda100}
@@ -797,6 +983,8 @@ def build(results):
         "<h1>10x or not: %s</h1>" % esc(name),
         '<p class="lead">%s to %s · branch %s · generated %s</p>' % (
             esc(results["first"]), esc(results["last"]), esc(repo.get("branch")), esc(results["generated"])),
+        '<p class="meta">People are not named in this report: each is shown as "Contributor A", "B" and so on, the one '
+        'with the most changes first. App and agent accounts keep their names.</p>' if results.get("anonymized") else "",
         headline_boxes(results.get("headline")),
         "<h2>1. What was recognized, and what was not</h2>",
         '<div class="cols"><div class="panel"><h3>Recognized</h3><ul>%s</ul></div>'
@@ -876,11 +1064,13 @@ def build(results):
         table(["Identity", "Changes", "Features", "Fixes"] + rate_headers
               + ["First draft", "Repair points", "Review points", "Confirmed later", "Missed in review"],
               people_rows) if people_rows else '<p class="none">Nobody has enough changes.</p>',
+    ] + ([] if results.get("anonymized") else [
         "<h3>Changes that lost the most lines to repairs</h3>",
         '<p class="meta">For checking by hand: the changes with the lowest line-weighted outcome score.</p>',
         table(["Change", "By", "Merged", "Lines", "Replaced", "Outcome"],
               [[Raw('<a href="%s">%s</a>' % (esc(u["url"]), esc(u["what"]))) if u.get("url") else u["what"], u["author"],
                 u["date"], u["size"], share_or_dash(u["replaced_share"]), fmt(u["outcome"], 3)] for u in results["worst"]], 3),
+    ]) + [
         "<h2>8. Questions for you</h2>",
         '<div class="panel"><ul>%s</ul><p class="meta">Answer in the chat; the agent applies the answers and '
         'computes the report again.</p></div>' % "".join("<li>%s</li>" % esc(q) for q in questions),
@@ -890,11 +1080,13 @@ def build(results):
     ]
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1"><title>10x or not: %s</title>'
-            '<style>%s</style></head><body><main>%s</main><div class="tip"></div><div class="bubble" role="tooltip"></div>'
+            '<meta name="10x-or-not" content="%s"><style>%s</style></head><body><main>%s</main><div class="tip"></div><div class="bubble" role="tooltip"></div>'
             '<script type="application/json" id="months">%s</script>'
             '<script type="application/json" id="glossary">%s</script>'
             '<script type="application/json" id="events">%s</script><script>%s</script></body></html>') % (
-        esc(name), CSS, "".join(body), json.dumps(week_data).replace("</", "<\\/"),
+        esc(name), esc(json.dumps({"repo": name, "first": results["first"], "last": results["last"],
+                                   "generated": results["generated"], "anonymized": bool(results.get("anonymized"))})),
+        CSS, "".join(body), json.dumps(week_data).replace("</", "<\\/"),
         json.dumps(GLOSSARY).replace("</", "<\\/"), json.dumps(event_names).replace("<", "\\u003c"), JS + INFO_JS)
 
 
@@ -902,6 +1094,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", required=True)
     parser.add_argument("--out")
+    parser.add_argument("--anonymize", action="store_true",
+                        help="replace every person with a label; use this for any report that is shown to others")
     args = parser.parse_args(argv)
     path = os.path.join(args.data, "results.json")
     if not os.path.exists(path):
@@ -909,6 +1103,8 @@ def main(argv=None):
         return 1
     with open(path, encoding="utf-8") as handle:
         results = json.load(handle)
+    if args.anonymize:
+        results = anonymize(results, args.data)
     out = args.out or os.path.join(args.data, "report.html")
     with open(out, "w", encoding="utf-8") as handle:
         handle.write(build(results))
@@ -921,7 +1117,7 @@ def main(argv=None):
                              "throughput_x": comparison["throughput_x"], "net_of_fixes_x": comparison.get("net_x"),
                              "notes": comparison["notes"]})
     totals = results["totals"]
-    print(json.dumps({"ok": True, "report": out, "headline": results.get("headline"),
+    print(json.dumps({"ok": True, "report": out, "anonymized": bool(results.get("anonymized")), "headline": results.get("headline"),
                       "recognized": results["findings"]["found"],
                       "not_recognized_or_missing": results["findings"]["missing"],
                       "whole_history": {"features": totals["features"], "fixes": totals["fixes"],

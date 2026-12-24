@@ -276,3 +276,26 @@ Give the user the path to the HTML file, and in the chat, in this order:
 
 Then run step 6 again. Nothing else needs repeating: changing
 `TOOL/config/weights.json` also needs only step 6.
+
+## Optional: publish a report as an example
+
+Only when the user asks for it. Example reports live in `TOOL/pages/` and are
+published at https://agentchatham.github.io/10x-or-not/ when a change to that
+folder reaches `main`.
+
+```sh
+python3 TOOL/tools/report.py --data DATA --anonymize --out TOOL/pages/<name>.html
+python3 TOOL/tools/pages.py
+```
+
+- **Never publish a report without `--anonymize`.** It replaces every person's
+  name, login and email with "Contributor A", "B", ... (the one with the most
+  changes first) and leaves out the list of single changes. Numbers for the
+  team do not change. `pages.py` writes `pages/index.html` and refuses any
+  report in the folder that was written without it.
+- App and agent accounts keep their names. The labels hide who is who from a
+  reader of the report; someone who reads the repository's history beside it
+  can still work out who joined on a given date. Say so to the user.
+- Publish only a repository whose history is public, or one the user owns and
+  has agreed to show.
+- Open a pull request with the new file and the index. Do not push to `main`.
