@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Write pages/index.html: the list of example reports published from this repository.
+"""Write docs/index.html: the list of example reports published from this repository.
 
-Usage: pages.py [--pages DIR]
+Usage: pages.py [--pages DIR]   (default: docs/, which GitHub Pages publishes)
 
 Reads every other .html file in the folder and lists it with its repository, the
 analyzed period and the date it was generated. Refuses a report that was not
@@ -44,7 +44,7 @@ def describe(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--pages", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pages"))
+    parser.add_argument("--pages", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs"))
     args = parser.parse_args(argv)
     reports, named, unknown = [], [], []
     for name in sorted(os.listdir(args.pages)):
