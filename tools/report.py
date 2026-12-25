@@ -96,7 +96,21 @@ class Timeline:
             cursor = (cursor.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
 
 
-def chart(timeline, title, subtitle, series, events, unit_format=compact, top=None, note=None, about=None):
+def label_width(text):
+    """Roughly how wide a bold 12px label is drawn, in chart units."""
+    return 7.2 * len(text)
+
+
+def stroke(cls, segment):
+    """A run of weeks with a value: a line, or a point when the run is a single week."""
+    if len(segment) > 1:
+        return ['<polyline class="line %s" points="%s"/>' % (cls, " ".join(segment))]
+    if segment:
+        return ['<circle class="dot %s" cx="%s" cy="%s" r="3"/>' % ((cls,) + tuple(segment[0].split(",")))]
+    return []
+
+
+def chart(timeline, title, subtitle, series, events, unit_format=compact, top=None, note=None, about=None, empty=None):
     """One measure over time. `series` is a list of (label, css class, values, hollow flags)."""
     values = [v for _, _, data, _ in series for v in data if v is not None]
     low = min(0, min(values)) if values else 0
@@ -110,7 +124,12 @@ def chart(timeline, title, subtitle, series, events, unit_format=compact, top=No
     parts = ['<svg viewBox="0 0 %d %d" role="img" aria-label="%s" class="chart" data-chart>' % (W, H, esc(title))]
     for tick in ticks:
         parts.append('<line class="grid" x1="%d" x2="%d" y1="%.1f" y2="%.1f"/>' % (LEFT, W - RIGHT, y(tick), y(tick)))
-        parts.append('<text class="tick" x="%d" y="%.1f" text-anchor="end">%s</text>' % (LEFT - 8, y(tick) + 4, esc(unit_format(tick))))
+        if values:
+            parts.append('<text class="tick" x="%d" y="%.1f" text-anchor="end">%s</text>' % (LEFT - 8, y(tick) + 4, esc(unit_format(tick))))
+    if not values:
+        # A scale with nothing on it reads as a measured zero. Say that there is nothing yet.
+        parts.append('<text class="empty" x="%.1f" y="%.1f" text-anchor="middle">%s</text>' % (
+            (LEFT + W - RIGHT) / 2.0, TOP + plot_h / 2.0, esc(empty or "Nothing to show for this period.")))
     parts.append('<line class="axis" x1="%d" x2="%d" y1="%.1f" y2="%.1f"/>' % (LEFT, W - RIGHT, y(0), y(0)))
     months = list(timeline.month_starts())
     for month in months:
@@ -124,6 +143,8 @@ def chart(timeline, title, subtitle, series, events, unit_format=compact, top=No
     previous_x, raised = None, False
     for event in events:
         ex = timeline.x(event["date"])
+        if not LEFT <= ex <= W - RIGHT:
+            continue  # an event from before the analyzed period has no place on this scale
         # Two events close together: lift every second number so they do not run into each other.
         raised = previous_x is not None and ex - previous_x < 16 and not raised
         previous_x = ex
@@ -139,8 +160,7 @@ def chart(timeline, title, subtitle, series, events, unit_format=compact, top=No
         segment, last_point = [], None
         for index, value in enumerate(data):
             if value is None:
-                if len(segment) > 1:
-                    parts.append('<polyline class="line %s" points="%s"/>' % (cls, " ".join(segment)))
+                parts.extend(stroke(cls, segment))
                 segment = []
                 continue
             px, py = timeline.points[index], y(value)
@@ -148,16 +168,23 @@ def chart(timeline, title, subtitle, series, events, unit_format=compact, top=No
             last_point = (px, py, value)
             if hollow and hollow[index]:
                 parts.append('<circle class="dot %s hollow" cx="%.1f" cy="%.1f" r="4"/>' % (cls, px, py))
-        if len(segment) > 1:
-            parts.append('<polyline class="line %s" points="%s"/>' % (cls, " ".join(segment)))
+        parts.extend(stroke(cls, segment))
         if last_point:
             parts.append('<circle class="dot %s end" cx="%.1f" cy="%.1f" r="4"/>' % (cls, last_point[0], last_point[1]))
-            ends.append([last_point[0] + 9, last_point[1] + 4, unit_format(last_point[2]) + (" " + label if len(series) > 1 else "")])
+            ends.append([last_point[0] + 9, last_point[1] + 4, unit_format(last_point[2]), label,
+                         last_point[0] >= timeline.points[-1] - 0.05])
+    # The name goes beside the value only when there is room for it: every line runs to the last
+    # week and every label fits before the edge. Otherwise the legend names the lines.
+    named = len(series) > 1 and all(
+        at_end and x + label_width("%s %s" % (text, label)) <= W for x, _, text, label, at_end in ends)
+    ends = [[x, ey, "%s %s" % (text, label) if named else text] for x, ey, text, label, _ in ends]
     # End labels that would sit on top of each other are spread apart.
     ends.sort(key=lambda e: e[1])
     for index in range(1, len(ends)):
-        if ends[index][1] - ends[index - 1][1] < 13:
-            ends[index][1] = ends[index - 1][1] + 13
+        for other in ends[:index]:
+            overlap = ends[index][0] < other[0] + label_width(other[2]) and other[0] < ends[index][0] + label_width(ends[index][2])
+            if overlap and ends[index][1] - other[1] < 13:
+                ends[index][1] = other[1] + 13
     for ex, ey, text in ends:
         parts.append('<text class="end-label" x="%.1f" y="%.1f">%s</text>' % (ex, ey, esc(text)))
     parts.append('<line class="cross" x1="0" x2="0" y1="%d" y2="%.1f" visibility="hidden"/>' % (TOP, TOP + plot_h))
@@ -619,7 +646,8 @@ figure{padding:14px 14px 8px}figcaption{margin:0 4px 4px}
 .line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}
 .dot{stroke:var(--surface);stroke-width:2}.dot.s1{fill:var(--s1)}.dot.s2{fill:var(--s2)}
 .dot.hollow{fill:var(--surface);stroke-width:2}.dot.s1.hollow{stroke:var(--s1)}.dot.s2.hollow{stroke:var(--s2)}
-.end-label{fill:var(--ink);font-size:12px;font-weight:600}
+.end-label{fill:var(--ink);font-size:12px;font-weight:600;paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round}
+.empty{fill:var(--ink2);font-size:13px;paint-order:stroke;stroke:var(--surface);stroke-width:6px;stroke-linejoin:round}
 .event{stroke:var(--ink2);stroke-width:1;opacity:.55}.event.unsure{opacity:.25}
 .event-label{fill:var(--ink2);font-size:10px;font-weight:600}
 .cross{stroke:var(--ink);stroke-width:1;opacity:.5}.hit{fill:transparent}
@@ -818,6 +846,11 @@ def build(results):
     def scaled(value):
         return None if value is None else value * wait_scale
 
+    # Weeks with too few features for a percentage, between weeks that have one.
+    shortest = [w["fix_rate"][str(windows[0])] for w in weeks]
+    known = [i for i, v in enumerate(shortest) if v is not None]
+    broken = bool(known) and any(v is None for v in shortest[known[0]:known[-1] + 1])
+
     charts = [
         chart(timeline, "Features and fixes", "merged per week", [
             ("features", "s1", [w["features"] for w in weeks], partial),
@@ -835,7 +868,12 @@ def build(results):
             note="A feature needed a fix when a later fix was judged, from its diff, to repair a fault that feature "
                  "introduced. A fix that only passes through a feature's lines does not count. Each line stops where the "
                  "features are too recent to have been watched for that long: they are not known to be clean, they are "
-                 "not known yet.", about="needed_fix"),
+                 "not known yet." + (
+                     " A line is broken where fewer than %d features were merged in those four weeks: too few "
+                     "for a percentage." % weights["min_features_for_rate"] if broken else ""),
+            about="needed_fix",
+            empty="Not known yet: no four weeks here have at least %d features that were watched for %d days." % (
+                weights["min_features_for_rate"], windows[0])),
     ] + ([] if not any(w["draft"] is not None for w in weeks) else [
         chart(timeline, "First-draft quality", "1.0 = merged without corrections; four weeks up to each point", [
             ("first draft", "s1", [w["draft"] for w in weeks], None)], leads, unit_format=lambda v: "%.2f" % v, top=1.0,

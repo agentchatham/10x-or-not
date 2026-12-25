@@ -82,6 +82,41 @@ class Formatting(unittest.TestCase):
         self.assertLessEqual(ticks[0], -3)
         self.assertGreaterEqual(ticks[-1], 17)
 
+    def chart(self, series, events=(), weeks=6, **options):
+        timeline = report.Timeline([{"week": day(7 * i)} for i in range(weeks)])
+        return report.chart(timeline, "Title", "subtitle", series, list(events), **options)
+
+    def test_a_week_with_no_known_week_beside_it_is_still_drawn(self):
+        drawn = self.chart([("rate", "s1", [1, 2, None, 5, None, None], None)])
+        self.assertEqual(len(re.findall(r'<polyline class="line s1"', drawn)), 1)
+        self.assertEqual(len(re.findall(r'<circle class="dot s1" [^>]*r="3"/>', drawn)), 1)
+
+    def test_an_event_from_before_the_period_is_not_drawn_beside_the_chart(self):
+        drawn = self.chart([("n", "s1", [1] * 6, None)], [{"date": day(-400), "n": 1}, {"date": day(10), "n": 2}])
+        self.assertEqual(re.findall(r'<text class="event-label"[^>]*>(\d+)</text>', drawn), ["2"])
+        self.assertEqual(len(re.findall(r'<line class="event"', drawn)), 1)
+
+    def test_a_chart_with_nothing_to_draw_says_so_and_has_no_scale(self):
+        drawn = self.chart([("rate", "s1", [None] * 6, None)], unit_format=lambda v: "%d%%" % round(v), empty="Not known yet.")
+        self.assertIn('>Not known yet.</text>', drawn)
+        self.assertNotIn("%</text>", drawn)
+
+    def end_labels(self, drawn):
+        return re.findall(r'<text class="end-label"[^>]*>([^<]*)</text>', drawn)
+
+    def test_lines_are_named_at_their_end_only_when_all_reach_it_and_the_names_fit(self):
+        full = [3, 4, 5, 6, 7, 8]
+        self.assertEqual(self.end_labels(self.chart([("features", "s1", full, None), ("fixes", "s2", full[::-1], None)])),
+                         ["8 features", "3 fixes"])
+        # A line that stops early ends inside the plot, where a name would cover the other lines.
+        self.assertEqual(self.end_labels(self.chart([("a", "s1", full, None), ("b", "s2", [9, 9, 9, None, None, None], None)])),
+                         ["9", "8"])
+        # A name too long for the margin would run off the page.
+        self.assertEqual(self.end_labels(self.chart([("to merge", "s1", full, None),
+                                                     ("to the first review by a person", "s2", full[::-1], None)])),
+                         ["8", "3"])
+        self.assertEqual(self.end_labels(self.chart([("only", "s1", full, None)])), ["8"])
+
 
 class NoResults(helpers.Case):
     def test_reporting_before_scoring_says_what_to_run(self):
